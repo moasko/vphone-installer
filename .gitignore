@@ -1,0 +1,6 @@
+# Never commit Apple firmware or a built phone folder: they contain Apple's iOS.
+*.ipsw
+*.img
+vm/
+logs/
+wsl/

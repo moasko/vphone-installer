@@ -1,0 +1,4 @@
+# The backend runs in Linux: keep LF even on a Windows checkout.
+*.sh   text eol=lf
+*.ps1  text eol=crlf
+*.cmd  text eol=crlf
