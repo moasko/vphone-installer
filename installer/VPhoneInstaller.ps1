@@ -23,7 +23,7 @@ $Root         = Split-Path -Parent $InstallerDir
 $BackendDir   = Join-Path $Root 'backend'
 $MainScript   = $PSCommandPath
 $AppTitle     = 'vphone Installer'
-$AppVersion   = '0.2.0'
+$AppVersion   = '0.2.1'
 
 . (Join-Path $InstallerDir 'lib\Core.ps1')
 
@@ -215,10 +215,7 @@ $MainXaml = @'
             <Button Style="{StaticResource Light}" Background="#4A4A4E" IsEnabled="False"/>
           </StackPanel>
           <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="8,4,0,18">
-            <Grid Width="44" Height="44">
-              <Border CornerRadius="11" Background="#3B82F6" Opacity="0.5" Margin="3,7,3,-3"><Border.Effect><BlurEffect Radius="12"/></Border.Effect></Border>
-              <Image x:Name="LogoImg" Width="44" Height="44"/>
-            </Grid>
+            <Image x:Name="LogoImg" Width="30" Height="30" VerticalAlignment="Center"/>
             <StackPanel Margin="10,0,0,0" VerticalAlignment="Center">
               <TextBlock FontSize="14" FontWeight="SemiBold" Foreground="#F5F5F7">vphone Installer</TextBlock>
               <TextBlock x:Name="VersionText" FontSize="11" Foreground="#98989D"/>
@@ -248,8 +245,8 @@ $MainXaml = @'
           <StackPanel Margin="28,22,28,20">
             <Grid>
               <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-              <Image x:Name="HeroLogo" Width="64" Height="64" VerticalAlignment="Top"/>
-              <StackPanel Grid.Column="1" Margin="16,2,0,0">
+              <Image x:Name="HeroLogo" Width="40" Height="40" VerticalAlignment="Top" Margin="0,3,0,0"/>
+              <StackPanel Grid.Column="1" Margin="14,0,0,0">
                 <TextBlock FontSize="22" FontWeight="Bold">Votre iPhone virtuel, en un clic</TextBlock>
                 <TextBlock FontSize="13" Foreground="#98989D" TextWrapping="Wrap" Margin="0,5,0,0">L'assistant installe WSL2, construit iOS 27 à partir du firmware d'Apple et installe l'émulateur. Comptez plusieurs heures, presque uniquement de l'attente : vous pouvez fermer la fenêtre, tout reprend où ça s'était arrêté.</TextBlock>
               </StackPanel>
@@ -344,15 +341,14 @@ $MainXaml = @'
         <!-- page 3 : terminé -->
         <Grid x:Name="PageDone" Grid.Row="1" Visibility="Collapsed">
           <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="520">
-            <Grid Width="112" Height="112" HorizontalAlignment="Center">
-              <Border CornerRadius="26" Background="#3B82F6" Opacity="0.45" Margin="8,18,8,-6"><Border.Effect><BlurEffect Radius="24"/></Border.Effect></Border>
-              <Image x:Name="DoneLogo" Width="112" Height="112"/>
-              <Grid Width="34" Height="34" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,-6,-6">
-                <Ellipse Fill="#1E1E20"/><Ellipse Fill="#30D158" Margin="3"/>
-                <TextBlock Text="&#xE73E;" FontFamily="Segoe MDL2 Assets" FontSize="13" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            <Grid Width="72" Height="72" HorizontalAlignment="Center">
+              <Image x:Name="DoneLogo" Width="72" Height="72"/>
+              <Grid Width="26" Height="26" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,-5,-5">
+                <Ellipse Fill="#1E1E20"/><Ellipse Fill="#30D158" Margin="2.5"/>
+                <TextBlock Text="&#xE73E;" FontFamily="Segoe MDL2 Assets" FontSize="10" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
               </Grid>
             </Grid>
-            <TextBlock FontSize="22" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,24,0,0">Votre iPhone est prêt</TextBlock>
+            <TextBlock FontSize="22" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,20,0,0">Votre iPhone est prêt</TextBlock>
             <TextBlock x:Name="DoneText" FontSize="13" Foreground="#98989D" TextWrapping="Wrap" TextAlignment="Center" Margin="0,8,0,0"/>
             <TextBlock x:Name="DonePath" FontFamily="SF Mono, Cascadia Mono, Consolas" FontSize="12" Foreground="#6E6E73" HorizontalAlignment="Center" Margin="0,12,0,0"/>
           </StackPanel>
@@ -409,7 +405,7 @@ function Show-Ask([string]$title, [string]$text, [string]$yes, [string]$no) {
   <Border Margin="20" CornerRadius="12" Background="#2C2C2E" BorderBrush="#26FFFFFF" BorderThickness="1" Padding="18,20,18,16">
     <Border.Effect><DropShadowEffect BlurRadius="30" ShadowDepth="8" Direction="270" Opacity="0.6"/></Border.Effect>
     <StackPanel>
-      <Image x:Name="Ico" Width="56" Height="56" HorizontalAlignment="Center"/>
+      <Image x:Name="Ico" Width="40" Height="40" HorizontalAlignment="Center"/>
       <TextBlock FontSize="13" FontWeight="Bold" TextAlignment="Center" TextWrapping="Wrap" Margin="0,12,0,0" Text="$(Esc $title)"/>
       <TextBlock FontSize="11.5" Foreground="#C7C7CC" TextAlignment="Center" TextWrapping="Wrap" Margin="0,6,0,0" Text="$(Esc $text)"/>
       <Grid Margin="0,18,0,0">
@@ -759,7 +755,7 @@ function Show-AskPreview([string]$path) {
         FontFamily="SF Pro Text, Segoe UI Variable Text, Segoe UI" Foreground="#F5F5F7" Left="-4000" Top="-4000">
   <Border Margin="20" CornerRadius="12" Background="#2C2C2E" BorderBrush="#26FFFFFF" BorderThickness="1" Padding="18,20,18,16">
     <StackPanel>
-      <Image x:Name="Ico" Width="56" Height="56" HorizontalAlignment="Center"/>
+      <Image x:Name="Ico" Width="40" Height="40" HorizontalAlignment="Center"/>
       <TextBlock FontSize="13" FontWeight="Bold" TextAlignment="Center" Margin="0,12,0,0" Text="Installer WSL2"/>
       <TextBlock FontSize="11.5" Foreground="#C7C7CC" TextAlignment="Center" TextWrapping="Wrap" Margin="0,6,0,0" Text="Windows va demander les droits administrateur, puis il faudra redémarrer le PC. L'assistant se rouvrira tout seul après le redémarrage."/>
       <Grid Margin="0,18,0,0">

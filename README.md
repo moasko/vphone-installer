@@ -1,4 +1,4 @@
-<p align="center"><img src="installer/assets/logo-256.png" width="112" alt="logo vphone Installer"></p>
+<p align="center"><img src="installer/assets/logo-256.png" width="64" alt="logo vphone Installer"></p>
 
 <h1 align="center">vphone Installer</h1>
 
@@ -22,7 +22,7 @@ Vous pouvez fermer la fenêtre à tout moment : la construction continue en arri
 
 ## Utilisation
 
-1. Téléchargez ce dépôt (bouton **Code → Download ZIP**) et décompressez-le.
+1. Téléchargez **`vphone-installer-<version>.zip`** depuis la [dernière release](https://github.com/moasko/vphone-installer/releases/latest), puis décompressez-le.
 2. Double-cliquez sur **`Install-VPhone.cmd`**.
 3. Choisissez un dossier d'installation sur un disque qui a **au moins 100 Go libres**.
 4. Facultatif : si vous avez déjà téléchargé `iPhone17,3_27.0.1_24A446_Restore.ipsw` (et `cloudOS*.ipsw`), indiquez leur dossier pour éviter de les télécharger à nouveau.
