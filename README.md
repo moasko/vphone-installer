@@ -1,6 +1,10 @@
-# vphone-installer
+<p align="center"><img src="installer/assets/logo-256.png" width="112" alt="logo vphone Installer"></p>
 
-**Un iPhone virtuel (iOS 27) sur Windows, installé depuis une seule fenêtre, sans taper de commande.**
+<h1 align="center">vphone Installer</h1>
+
+<p align="center"><b>Un iPhone virtuel (iOS 27) sur Windows, installé depuis une seule fenêtre, sans taper de commande.</b></p>
+
+<p align="center"><img src="docs/screenshots/welcome.png" width="760" alt="Page d'accueil : vérification du PC"></p>
 
 [vphone-windows](https://github.com/atomsprout/vphone-windows) fait tourner un iPhone virtuel dans une fenêtre Windows. Mais avant de l'utiliser, il faut fabriquer soi-même le « dossier téléphone » à partir du firmware publié par Apple. Pour ça, le guide officiel demande d'installer WSL2, de taper des commandes Linux, d'attendre plusieurs heures puis de copier des fichiers à la main.
 
@@ -23,6 +27,12 @@ Vous pouvez fermer la fenêtre à tout moment : la construction continue en arri
 3. Choisissez un dossier d'installation sur un disque qui a **au moins 100 Go libres**.
 4. Facultatif : si vous avez déjà téléchargé `iPhone17,3_27.0.1_24A446_Restore.ipsw` (et `cloudOS*.ipsw`), indiquez leur dossier pour éviter de les télécharger à nouveau.
 5. Cliquez sur **Installer**.
+
+## Aperçu
+
+| Construction en cours | Terminé |
+|---|---|
+| ![progression](docs/screenshots/progress.png) | ![terminé](docs/screenshots/done.png) |
 
 ## Configuration requise
 

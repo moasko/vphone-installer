@@ -2,7 +2,9 @@
 
 ```
 Install-VPhone.cmd
-└─ installer/VPhoneInstaller.ps1      Assistant WinForms (PowerShell 5.1, inclus dans Windows)
+└─ installer/VPhoneInstaller.ps1      Interface WPF au style macOS (PowerShell 5.1, inclus dans Windows)
+   ├─ installer/lib/Core.ps1          logique sans interface : état, vérifications, étapes, lecture du journal
+   ├─ installer/assets/logo.xaml      logo vectoriel (tools/Export-Logo.ps1 → PNG + ICO)
    ├─ vérifications                   RAM, CPU, virtualisation, Vulkan (sonde C# via vulkan-1.dll), disque
    ├─ wsl --install --no-distribution (élevé, une fois) + RunOnce pour reprendre après redémarrage
    ├─ wsl --install -d Ubuntu-26.04 --name vphone-builder --location <dossier>\wsl
@@ -78,6 +80,13 @@ request à vphone-linux, puis retirés d'ici une fois fusionnés.
   l'explique.
 - **Fournir iOS** : seul le PC de l'utilisateur le télécharge chez Apple. Aucune image n'est
   redistribuée.
+
+## Développement
+
+- `VPhoneInstaller.ps1 -SelfTest` : affiche les vérifications dans la console.
+- `VPhoneInstaller.ps1 -Screenshot docs\screenshots` : génère les captures du README avec des données
+  de démonstration (rien n'est installé).
+- `tools\Export-Logo.ps1` : régénère `logo-256.png`, `logo-512.png` et `vphone-installer.ico`.
 
 ## Idées pour la suite
 

@@ -1,274 +1,31 @@
-﻿# vphone-installer: installe un iPhone virtuel (iOS 27, vphone-windows) depuis une seule fenêtre.
+﻿# vphone-installer : installe un iPhone virtuel (iOS 27, vphone-windows) depuis une seule fenêtre.
 # Aucune commande à taper : vérifications, WSL2, distribution de build dédiée, construction du
 # dossier téléphone (vphone-linux), copie vers Windows, installation de vphone-windows, lancement.
+# Interface WPF au style macOS (mode sombre) : feux de fenêtre, barre latérale, listes groupées.
 #
 #   Double-cliquer Install-VPhone.cmd, ou :
 #   powershell -ExecutionPolicy Bypass -STA -File VPhoneInstaller.ps1 [-Resume] [-Distro nom]
+#   ... -SelfTest              vérifications dans la console, sans fenêtre
+#   ... -Screenshot <dossier>  captures des pages (données de démonstration), puis quitte
 param(
     [switch]$Resume,
     [string]$Distro = 'vphone-builder',
     [string]$BuildUser = 'vphone',
     [string]$UbuntuImage = 'Ubuntu-26.04',
-    [switch]$SelfTest   # affiche les vérifications dans la console, sans fenêtre
+    [switch]$SelfTest,
+    [string]$Screenshot = ''
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
 
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-[Windows.Forms.Application]::EnableVisualStyles()
+$InstallerDir = $PSScriptRoot
+$Root         = Split-Path -Parent $InstallerDir
+$BackendDir   = Join-Path $Root 'backend'
+$MainScript   = $PSCommandPath
+$AppTitle     = 'vphone Installer'
+$AppVersion   = '0.2.0'
 
-$Root       = Split-Path -Parent $PSScriptRoot           # le dépôt vphone-installer
-$BackendDir = Join-Path $Root 'backend'
-$StateDir   = Join-Path $env:LOCALAPPDATA 'vphone-installer'
-$StateFile  = Join-Path $StateDir 'state.json'
-$RunOnceKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
-$AppTitle   = 'Installateur iPhone virtuel (vphone)'
-[void](New-Item -ItemType Directory -Force -Path $StateDir)
-
-# =============================================================================== état ===
-function Get-State {
-    if (Test-Path -LiteralPath $StateFile) {
-        try { return Get-Content -LiteralPath $StateFile -Raw | ConvertFrom-Json } catch { }
-    }
-    return [pscustomobject]@{ installDir = ''; firmwareDir = ''; ipsw = ''; cloudos = ''; phase = 'new'; step = '' }
-}
-function Save-State { $script:State | ConvertTo-Json | Set-Content -LiteralPath $StateFile -Encoding UTF8 }
-$script:State = Get-State
-
-# ======================================================================== utilitaires ===
-function ConvertTo-WslPath([string]$p) {
-    $full = [IO.Path]::GetFullPath($p)
-    if ($full -notmatch '^([A-Za-z]):\\?(.*)$') { throw "chemin non pris en charge : $full" }
-    $rest = $Matches[2] -replace '\\', '/'
-    return ('/mnt/{0}/{1}' -f $Matches[1].ToLower(), $rest).TrimEnd('/')
-}
-function Get-FreeGB([string]$path) {
-    try {
-        $drive = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($path))
-        return [int]((New-Object IO.DriveInfo($drive)).AvailableFreeSpace / 1GB)
-    } catch { return -1 }
-}
-function Invoke-Hidden([string]$exe, [string]$arguments, [string]$log) {
-    # Lance un processus sans fenêtre ; renvoie l'objet Process (non bloquant).
-    $psi = @{ FilePath = $exe; ArgumentList = $arguments; WindowStyle = 'Hidden'; PassThru = $true }
-    if ($log) { $psi.RedirectStandardOutput = $log; $psi.RedirectStandardError = "$log.err" }
-    return Start-Process @psi
-}
-function Invoke-HiddenWait([string]$exe, [string]$arguments) {
-    $p = Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Hidden -PassThru -Wait
-    return $p.ExitCode
-}
-function Get-WslDistros {
-    try {
-        $out = & wsl.exe --list --quiet 2>$null
-        if ($LASTEXITCODE -ne 0) { return @() }
-        # wsl.exe écrit en UTF-16 : PowerShell laisse des NUL dans les lignes.
-        return @($out | ForEach-Object { ($_ -replace "`0", '').Trim() } | Where-Object { $_ })
-    } catch { return @() }
-}
-function Test-WslReady {
-    try {
-        $null = & wsl.exe --status 2>$null
-        return ($LASTEXITCODE -eq 0)
-    } catch { return $false }
-}
-function Find-VphoneWindows {
-    $cands = @(
-        (Join-Path $env:LOCALAPPDATA 'Programs\vphone-windows\vphone.cmd'),
-        (Join-Path $env:LOCALAPPDATA 'Programs\vphone-windows\app\vphone.cmd')
-    )
-    foreach ($c in $cands) { if (Test-Path -LiteralPath $c) { return $c } }
-    return $null
-}
-function Find-Firmware([string]$dir) {
-    $r = @{ ipsw = ''; cloudos = '' }
-    if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { return $r }
-    $files = Get-ChildItem -LiteralPath $dir -Recurse -Depth 3 -Filter *.ipsw -File -ErrorAction SilentlyContinue
-    $i = $files | Where-Object { $_.Name -like 'iPhone17,3_27.0.1_24A446_Restore.ipsw' } | Select-Object -First 1
-    $c = $files | Where-Object { $_.Name -like 'cloudOS*.ipsw' -and $_.Length -gt 1GB -and $_.Length -lt 2GB } |
-         Select-Object -First 1
-    if ($i) { $r.ipsw = $i.FullName }
-    if ($c) { $r.cloudos = $c.FullName }
-    return $r
-}
-
-# ------------------------------------------------------------------ sonde Vulkan (C#) ---
-# vphone-windows affiche l'iPhone via Vulkan et exige VK_EXT_external_memory_host.
-$vk = @'
-using System; using System.Collections.Generic; using System.Runtime.InteropServices;
-public static class VkProbe {
-  [DllImport("vulkan-1.dll")] static extern int vkCreateInstance(IntPtr info, IntPtr alloc, out IntPtr inst);
-  [DllImport("vulkan-1.dll")] static extern void vkDestroyInstance(IntPtr inst, IntPtr alloc);
-  [DllImport("vulkan-1.dll")] static extern int vkEnumeratePhysicalDevices(IntPtr inst, ref uint n, IntPtr[] devs);
-  [DllImport("vulkan-1.dll")] static extern void vkGetPhysicalDeviceProperties(IntPtr dev, IntPtr props);
-  [DllImport("vulkan-1.dll")] static extern int vkEnumerateDeviceExtensionProperties(IntPtr dev, IntPtr layer, ref uint n, IntPtr props);
-  static IntPtr Zeroed(int size) { IntPtr p = Marshal.AllocHGlobal(size); Marshal.Copy(new byte[size], 0, p, size); return p; }
-  // Une ligne par carte : "nom|1" si l'extension est là, "nom|0" sinon.
-  public static string[] Probe(string ext) {
-    List<string> res = new List<string>();
-    IntPtr ci = Zeroed(64);               // VkInstanceCreateInfo (x64 : 64 octets)
-    Marshal.WriteInt32(ci, 0, 1);         // VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO
-    IntPtr inst;
-    int r = vkCreateInstance(ci, IntPtr.Zero, out inst);
-    Marshal.FreeHGlobal(ci);
-    if (r != 0) { res.Add("!vkCreateInstance " + r); return res.ToArray(); }
-    try {
-      uint n = 0; int re = vkEnumeratePhysicalDevices(inst, ref n, null);
-      if (re != 0) { res.Add("!vkEnumeratePhysicalDevices " + re); return res.ToArray(); }
-      IntPtr[] devs = new IntPtr[n]; vkEnumeratePhysicalDevices(inst, ref n, devs);
-      foreach (IntPtr d in devs) {
-        IntPtr props = Zeroed(1024);      // VkPhysicalDeviceProperties (824 octets)
-        vkGetPhysicalDeviceProperties(d, props);
-        string name = Marshal.PtrToStringAnsi(new IntPtr(props.ToInt64() + 20));
-        Marshal.FreeHGlobal(props);
-        uint m = 0; vkEnumerateDeviceExtensionProperties(d, IntPtr.Zero, ref m, IntPtr.Zero);
-        IntPtr e = Zeroed((int)(260 * Math.Max(m, 1)));   // VkExtensionProperties : 260 octets
-        vkEnumerateDeviceExtensionProperties(d, IntPtr.Zero, ref m, e);
-        bool has = false;
-        for (int i = 0; i < m; i++) {
-          if (Marshal.PtrToStringAnsi(new IntPtr(e.ToInt64() + 260L * i)) == ext) { has = true; break; }
-        }
-        Marshal.FreeHGlobal(e);
-        res.Add(name + "|" + (has ? "1" : "0"));
-      }
-    } finally { vkDestroyInstance(inst, IntPtr.Zero); }
-    return res.ToArray();
-  }
-}
-'@
-function Get-VulkanCheck {
-    try {
-        if (-not ('VkProbe' -as [type])) { Add-Type -TypeDefinition $vk -Language CSharp }
-        $lines = [VkProbe]::Probe('VK_EXT_external_memory_host')
-        if ($lines.Count -eq 0) { return @{ ok = $false; detail = 'aucune carte graphique Vulkan trouvée' } }
-        if ($lines[0].StartsWith('!')) { return @{ ok = $false; detail = "le pilote Vulkan n'a pas pu initialiser la carte ($($lines[0].Substring(1))) : mettez à jour le pilote graphique" } }
-        $good = @($lines | Where-Object { $_.EndsWith('|1') } | ForEach-Object { $_.Split('|')[0] })
-        if ($good.Count -gt 0) { return @{ ok = $true; detail = ($good -join ', ') } }
-        $names = ($lines | ForEach-Object { $_.Split('|')[0] }) -join ', '
-        return @{ ok = $false; detail = "$names : extension VK_EXT_external_memory_host absente" }
-    } catch {
-        return @{ ok = $false; detail = 'pilote Vulkan introuvable (vulkan-1.dll)' }
-    }
-}
-
-# ===================================================================== vérifications ===
-# Chaque vérification : Name, Level (ok | warn | fail), Detail. Un "fail" bloque l'installation.
-function Get-Checks([string]$installDir) {
-    $checks = New-Object System.Collections.ArrayList
-    function Add-Check($n, $l, $d) { [void]$checks.Add([pscustomobject]@{ Name = $n; Level = $l; Detail = $d }) }
-
-    $os = [Environment]::OSVersion.Version
-    if (-not [Environment]::Is64BitOperatingSystem) { Add-Check 'Windows' 'fail' 'Windows 64 bits requis' }
-    elseif ($os.Build -lt 19041) { Add-Check 'Windows' 'fail' "build $($os.Build) : Windows 10 2004 (19041) ou plus récent requis" }
-    else { Add-Check 'Windows' 'ok' "Windows build $($os.Build), 64 bits" }
-
-    $cs = Get-CimInstance Win32_ComputerSystem
-    $ram = [math]::Round($cs.TotalPhysicalMemory / 1GB)
-    if ($ram -lt 12) { Add-Check 'Mémoire' 'fail' "$ram Go : 16 Go minimum" }
-    elseif ($ram -lt 16) { Add-Check 'Mémoire' 'warn' "$ram Go : 16 Go recommandés, la construction peut échouer" }
-    else { Add-Check 'Mémoire' 'ok' "$ram Go" }
-
-    $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
-    $threads = [int]$cpu.NumberOfLogicalProcessors
-    if ($threads -lt 8) { Add-Check 'Processeur' 'warn' "$($cpu.Name.Trim()) ($threads threads) : ça marchera, mais lentement" }
-    else { Add-Check 'Processeur' 'ok' "$($cpu.Name.Trim()) ($threads threads)" }
-
-    $virt = $cs.HypervisorPresent -or $cpu.VirtualizationFirmwareEnabled
-    if ($virt) { Add-Check 'Virtualisation' 'ok' 'activée (nécessaire pour WSL2)' }
-    else { Add-Check 'Virtualisation' 'fail' 'désactivée : activez Intel VT-x / AMD-V (SVM) dans le BIOS, puis relancez' }
-
-    $g = Get-VulkanCheck
-    if ($g.ok) { Add-Check 'Carte graphique' 'ok' $g.detail }
-    else { Add-Check 'Carte graphique' 'warn' "$($g.detail). La construction marchera, mais l'écran de l'iPhone risque de rester noir." }
-
-    $haveDistro = (Get-WslDistros) -contains $Distro
-    $need = if ($haveDistro) { 40 } else { 100 }
-    if (-not $installDir) { Add-Check 'Espace disque' 'fail' "choisissez un dossier d'installation" }
-    else {
-        $free = Get-FreeGB $installDir
-        if ($free -lt 0) { Add-Check 'Espace disque' 'fail' 'lecteur introuvable' }
-        elseif ($free -lt $need) { Add-Check 'Espace disque' 'fail' "$free Go libres : $need Go nécessaires sur ce lecteur" }
-        else { Add-Check 'Espace disque' 'ok' "$free Go libres (environ $need Go utilisés)" }
-    }
-
-    if (Test-WslReady) { Add-Check 'WSL2' 'ok' 'installé' }
-    else { Add-Check 'WSL2' 'warn' "sera installé (droits administrateur demandés une fois, puis redémarrage)" }
-
-    $fw = Find-Firmware $script:State.firmwareDir
-    if ($fw.ipsw) { Add-Check 'Firmware iOS' 'ok' "réutilisé : $(Split-Path -Leaf $fw.ipsw)" }
-    else { Add-Check 'Firmware iOS' 'ok' "sera téléchargé chez Apple (environ 13,5 Go)" }
-    return $checks
-}
-function Get-BestInstallDir {
-    # Le lecteur fixe avec le plus d'espace libre.
-    $d = [IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady } |
-         Sort-Object AvailableFreeSpace -Descending | Select-Object -First 1
-    if ($d) { return (Join-Path $d.RootDirectory.FullName 'vphone') }
-    return 'C:\vphone'
-}
-
-# ============================================================== progression du build ===
-# Repères lus dans build.log -> pourcentage global et texte affiché.
-$Milestones = @(
-    @{ re = '^@@STAGE sources';                    pct = 1;  text = 'Téléchargement de vphone-linux' },
-    @{ re = '^@@STAGE fixes';                      pct = 2;  text = 'Application des correctifs WSL' },
-    @{ re = '^@@STAGE setup';                      pct = 3;  text = 'Construction des outils (1 à 2 h, une seule fois)' },
-    @{ re = 'Installing system packages';          pct = 4;  text = 'Installation des paquets Ubuntu' },
-    @{ re = 'Installing rustup';                   pct = 7;  text = 'Installation de Rust' },
-    @{ re = 'Installing rcodesign';                pct = 8;  text = 'Installation de rcodesign' },
-    @{ re = 'Building reims-vgpu';                 pct = 10; text = 'Compilation du GPU virtuel (reims-vgpu)' },
-    @{ re = 'Building QEMU';                       pct = 14; text = 'Compilation de QEMU' },
-    @{ re = "firmware tooling for Linux";          pct = 18; text = 'Compilation des outils firmware (vphone-cli)' },
-    @{ re = 'Building linux-apfs-rw';              pct = 20; text = 'Compilation du module APFS' },
-    @{ re = 'building the WSL kernel once';        pct = 21; text = 'Compilation du noyau WSL (10 à 40 min)' },
-    @{ re = 'release bundle';                      pct = 27; text = 'Récupération des ROMs de démarrage' },
-    @{ re = '^@@STAGE firmware';                   pct = 28; text = 'Préparation du firmware Apple' },
-    @{ re = '^@@STAGE create';                     pct = 30; text = "Construction de l'iPhone" },
-    @{ re = '(▶|•) firmware';                      pct = 31; text = "Téléchargement d'iOS chez Apple (13,5 Go)" },
-    @{ re = '(▶|•) gpu-driver';                    pct = 40; text = 'Extraction du pilote graphique (20 à 40 min)' },
-    @{ re = '(▶|•) prepare';                       pct = 47; text = 'Préparation du firmware' },
-    @{ re = '(▶|•) patch';                         pct = 52; text = 'Modification du firmware' },
-    @{ re = '(▶|•) restore';                       pct = 57; text = "Restauration d'iOS dans le disque virtuel (30 à 60 min)" },
-    @{ re = '(▶|•) cfw';                           pct = 68; text = 'Installation du firmware modifié (30 à 60 min)' },
-    @{ re = '(▶|•) booted';                        pct = 76; text = 'Premier démarrage : migration des données iOS (30 min à 2 h)' },
-    @{ re = 'restarting the guest';                pct = 93; text = "Redémarrage de l'iPhone" },
-    @{ re = 'is up and unlocked';                  pct = 95; text = "L'iPhone a démarré" },
-    @{ re = '^@@STAGE stop';                       pct = 96; text = "Arrêt de l'iPhone dans WSL" },
-    @{ re = '^@@STAGE copy';                       pct = 97; text = 'Copie du dossier téléphone vers Windows' }
-)
-
-$script:LogPos = 0L
-$script:LogTail = New-Object System.Collections.Generic.List[string]
-$script:BuildPct = 0
-$script:BuildText = ''
-$script:BuildResult = $null   # $null | 'done' | 'failed'
-$script:BuildMessage = ''
-
-function Read-BuildLog([string]$path) {
-    if (-not (Test-Path -LiteralPath $path)) { return }
-    $fs = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
-    try {
-        if ($fs.Length -lt $script:LogPos) { $script:LogPos = 0 }
-        $fs.Seek($script:LogPos, 'Begin') | Out-Null
-        $buf = New-Object byte[] ($fs.Length - $script:LogPos)
-        $n = $fs.Read($buf, 0, $buf.Length)
-        $script:LogPos += $n
-    } finally { $fs.Close() }
-    if ($n -le 0) { return }
-    $text = [Text.Encoding]::UTF8.GetString($buf, 0, $n) -replace "$([char]27)\[[0-9;]*m", ''
-    foreach ($raw in ($text -split "`r?`n|`r")) {
-        $line = $raw.TrimEnd()
-        if (-not $line) { continue }
-        foreach ($m in $Milestones) {
-            if ($line -match $m.re -and $m.pct -ge $script:BuildPct) { $script:BuildPct = $m.pct; $script:BuildText = $m.text }
-        }
-        if ($line -match '^@@DONE (.*)$')   { $script:BuildResult = 'done';   $script:BuildMessage = $Matches[1] }
-        if ($line -match '^@@FAILED (.*)$') { $script:BuildResult = 'failed'; $script:BuildMessage = $Matches[1] }
-        if ($line -match '^@@STAGE')        { $script:BuildResult = $null }
-        $script:LogTail.Add($line)
-    }
-    while ($script:LogTail.Count -gt 300) { $script:LogTail.RemoveAt(0) }
-}
+. (Join-Path $InstallerDir 'lib\Core.ps1')
 
 if ($SelfTest) {
     $dir = if ($script:State.installDir) { $script:State.installDir } else { Get-BestInstallDir }
@@ -278,248 +35,612 @@ if ($SelfTest) {
     return
 }
 
-# ====================================================================== interface ===
-$font  = New-Object Drawing.Font('Segoe UI', 10)
-$fontT = New-Object Drawing.Font('Segoe UI Semibold', 15)
-$form = New-Object Windows.Forms.Form
-$form.Text = $AppTitle; $form.StartPosition = 'CenterScreen'; $form.Font = $font
-$form.ClientSize = New-Object Drawing.Size(760, 600); $form.FormBorderStyle = 'FixedSingle'
-$form.MaximizeBox = $false; $form.AutoScaleMode = 'Dpi'
-$ico = Join-Path $Root 'installer\vphone.ico'
-if (Test-Path -LiteralPath $ico) { $form.Icon = New-Object Drawing.Icon($ico) }
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 
-function New-Label($text, $x, $y, $w, $h, $f) {
-    $l = New-Object Windows.Forms.Label
-    $l.Text = $text; $l.Location = New-Object Drawing.Point($x, $y); $l.Size = New-Object Drawing.Size($w, $h)
-    if ($f) { $l.Font = $f }
-    return $l
+# ============================================================================ thème ===
+# Couleurs du mode sombre de macOS (systemBlue, systemGreen…), police SF si présente.
+$ThemeXaml = @'
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <SolidColorBrush x:Key="Blue" Color="#0A84FF"/>
+  <SolidColorBrush x:Key="Label" Color="#F5F5F7"/>
+  <SolidColorBrush x:Key="Secondary" Color="#98989D"/>
+  <SolidColorBrush x:Key="Tertiary" Color="#6E6E73"/>
+  <SolidColorBrush x:Key="Group" Color="#2C2C2E"/>
+  <SolidColorBrush x:Key="Separator" Color="#3A3A3C"/>
+  <LinearGradientBrush x:Key="Brand" StartPoint="0,0" EndPoint="1,1">
+    <GradientStop Color="#8B5CF6" Offset="0"/><GradientStop Color="#3B82F6" Offset="0.55"/><GradientStop Color="#06B6D4" Offset="1"/>
+  </LinearGradientBrush>
+
+  <!-- bouton par défaut macOS : bleu, reflet en haut -->
+  <Style x:Key="Primary" TargetType="Button">
+    <Setter Property="Foreground" Value="White"/>
+    <Setter Property="FontSize" Value="13"/>
+    <Setter Property="FontWeight" Value="Medium"/>
+    <Setter Property="Height" Value="28"/>
+    <Setter Property="MinWidth" Value="96"/>
+    <Setter Property="Padding" Value="16,0"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Border x:Name="bd" CornerRadius="7" BorderBrush="#33FFFFFF" BorderThickness="0,1,0,0" Padding="{TemplateBinding Padding}">
+            <Border.Background>
+              <LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#2E95FF" Offset="0"/><GradientStop Color="#0A7AF2" Offset="1"/></LinearGradientBrush>
+            </Border.Background>
+            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsPressed" Value="True"><Setter TargetName="bd" Property="Opacity" Value="0.8"/></Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter TargetName="bd" Property="Opacity" Value="0.35"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <!-- bouton poussoir macOS (sombre) -->
+  <Style x:Key="Push" TargetType="Button">
+    <Setter Property="Foreground" Value="#F5F5F7"/>
+    <Setter Property="FontSize" Value="13"/>
+    <Setter Property="Height" Value="28"/>
+    <Setter Property="MinWidth" Value="80"/>
+    <Setter Property="Padding" Value="14,0"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Border x:Name="bd" CornerRadius="7" Background="#4A4A4E" BorderBrush="#24FFFFFF" BorderThickness="0,1,0,0" Padding="{TemplateBinding Padding}">
+            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="#545458"/></Trigger>
+            <Trigger Property="IsPressed" Value="True"><Setter TargetName="bd" Property="Background" Value="#636366"/></Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter TargetName="bd" Property="Opacity" Value="0.4"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <!-- lien texte bleu (« Afficher les détails ») -->
+  <Style x:Key="Link" TargetType="Button">
+    <Setter Property="Foreground" Value="#0A84FF"/>
+    <Setter Property="FontSize" Value="12"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="Button"><ContentPresenter/></ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <!-- feux de fenêtre -->
+  <Style x:Key="Light" TargetType="Button">
+    <Setter Property="Width" Value="12"/>
+    <Setter Property="Height" Value="12"/>
+    <Setter Property="Margin" Value="0,0,8,0"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Grid>
+            <Ellipse Fill="{TemplateBinding Background}" Stroke="#26000000" StrokeThickness="0.5"/>
+            <TextBlock x:Name="g" Text="{TemplateBinding Content}" FontFamily="Segoe MDL2 Assets" FontSize="6.5" Foreground="#99000000"
+                       HorizontalAlignment="Center" VerticalAlignment="Center" Opacity="0"/>
+          </Grid>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="g" Property="Opacity" Value="1"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <Style x:Key="Field" TargetType="TextBox">
+    <Setter Property="Foreground" Value="#F5F5F7"/>
+    <Setter Property="CaretBrush" Value="#F5F5F7"/>
+    <Setter Property="FontSize" Value="13"/>
+    <Setter Property="Height" Value="26"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="TextBox">
+          <Border x:Name="bd" CornerRadius="6" Background="#1C1C1E" BorderBrush="#48484A" BorderThickness="1">
+            <ScrollViewer x:Name="PART_ContentHost" Margin="7,0" VerticalAlignment="Center"
+                          HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Hidden"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsKeyboardFocused" Value="True">
+              <Setter TargetName="bd" Property="BorderBrush" Value="#0A84FF"/><Setter TargetName="bd" Property="BorderThickness" Value="2"/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <!-- barres de défilement superposées, fines -->
+  <Style TargetType="ScrollBar">
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="ScrollBar">
+          <Track x:Name="PART_Track" IsDirectionReversed="True">
+            <Track.Thumb>
+              <Thumb><Thumb.Template><ControlTemplate TargetType="Thumb"><Border CornerRadius="3" Background="#59FFFFFF" Margin="2"/></ControlTemplate></Thumb.Template></Thumb>
+            </Track.Thumb>
+          </Track>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+    <Style.Triggers>
+      <Trigger Property="Orientation" Value="Vertical"><Setter Property="Width" Value="10"/><Setter Property="MinWidth" Value="10"/></Trigger>
+      <Trigger Property="Orientation" Value="Horizontal"><Setter Property="Height" Value="0"/><Setter Property="MinHeight" Value="0"/></Trigger>
+    </Style.Triggers>
+  </Style>
+</ResourceDictionary>
+'@
+
+function ConvertFrom-Xaml([string]$xaml) { return [Windows.Markup.XamlReader]::Parse($xaml) }
+$Theme = ConvertFrom-Xaml $ThemeXaml
+$Logo = ConvertFrom-Xaml ([IO.File]::ReadAllText((Join-Path $InstallerDir 'assets\logo.xaml')))
+function Esc([string]$s) { return [Security.SecurityElement]::Escape($s) }
+function Brush([string]$hex) { return New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString($hex)) }
+# Le thème est injecté dans <Window.Resources> avant l'analyse : les StaticResource sont résolues au chargement.
+$ThemeInner = $ThemeXaml -replace '(?s)^\s*<ResourceDictionary[^>]*>', '<ResourceDictionary>'
+function Add-Theme([string]$xaml) { return ($xaml -replace '(<Window [^>]*>)', ('$1<Window.Resources>' + $ThemeInner + '</Window.Resources>')) }
+
+# =================================================================== fenêtre principale ===
+$MainXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="vphone Installer" Width="1000" Height="700" WindowStartupLocation="CenterScreen"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent" ResizeMode="CanMinimize"
+        FontFamily="SF Pro Text, Segoe UI Variable Text, Segoe UI" FontSize="13" Foreground="#F5F5F7"
+        UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
+  <Border x:Name="Shell" Margin="22" CornerRadius="12" Background="#1E1E20" BorderBrush="#000000" BorderThickness="1">
+    <Border.Effect><DropShadowEffect BlurRadius="34" ShadowDepth="10" Direction="270" Opacity="0.55" Color="#000000"/></Border.Effect>
+    <Border CornerRadius="11" BorderBrush="#1AFFFFFF" BorderThickness="1" ClipToBounds="True">
+    <Grid>
+      <Grid.ColumnDefinitions><ColumnDefinition Width="232"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+
+      <!-- barre latérale (liste source, translucide) -->
+      <Border Grid.Column="0" CornerRadius="11,0,0,11" BorderBrush="#000000" BorderThickness="0,0,1,0" x:Name="Sidebar">
+        <Border.Background>
+          <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+            <GradientStop Color="#2B2833" Offset="0"/><GradientStop Color="#252529" Offset="0.5"/><GradientStop Color="#232326" Offset="1"/>
+          </LinearGradientBrush>
+        </Border.Background>
+        <Grid Margin="10,0,10,14">
+          <Grid.RowDefinitions><RowDefinition Height="52"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+          <StackPanel x:Name="Lights" Orientation="Horizontal" Margin="10,0,0,0" VerticalAlignment="Center">
+            <Button x:Name="BtnX" Style="{StaticResource Light}" Background="#FF5F57" Content="&#xE8BB;"/>
+            <Button x:Name="BtnMin" Style="{StaticResource Light}" Background="#FEBC2E" Content="&#xE921;"/>
+            <Button Style="{StaticResource Light}" Background="#4A4A4E" IsEnabled="False"/>
+          </StackPanel>
+          <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="8,4,0,18">
+            <Grid Width="44" Height="44">
+              <Border CornerRadius="11" Background="#3B82F6" Opacity="0.5" Margin="3,7,3,-3"><Border.Effect><BlurEffect Radius="12"/></Border.Effect></Border>
+              <Image x:Name="LogoImg" Width="44" Height="44"/>
+            </Grid>
+            <StackPanel Margin="10,0,0,0" VerticalAlignment="Center">
+              <TextBlock FontSize="14" FontWeight="SemiBold" Foreground="#F5F5F7">vphone Installer</TextBlock>
+              <TextBlock x:Name="VersionText" FontSize="11" Foreground="#98989D"/>
+            </StackPanel>
+          </StackPanel>
+          <StackPanel Grid.Row="2">
+            <TextBlock Text="Étapes" FontSize="11" FontWeight="SemiBold" Foreground="#6E6E73" Margin="10,0,0,6"/>
+            <StackPanel x:Name="StepList"/>
+          </StackPanel>
+          <TextBlock Grid.Row="3" FontSize="11" Foreground="#6E6E73" TextWrapping="Wrap" Margin="10,0,6,0">iOS est téléchargé chez Apple, sur votre PC. Rien n'est redistribué.</TextBlock>
+        </Grid>
+      </Border>
+
+      <!-- contenu -->
+      <Grid Grid.Column="1">
+        <Grid.RowDefinitions><RowDefinition Height="52"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <!-- barre d'outils unifiée -->
+        <Border x:Name="TitleBar" Background="#1E1E20" BorderBrush="#000000" BorderThickness="0,0,0,1">
+          <DockPanel Margin="22,0,18,0">
+            <TextBlock x:Name="ToolbarTitle" FontSize="15" FontWeight="Bold" VerticalAlignment="Center" Text="Bienvenue"/>
+            <TextBlock x:Name="ToolbarSub" FontSize="12" Foreground="#98989D" VerticalAlignment="Center" HorizontalAlignment="Right"/>
+          </DockPanel>
+        </Border>
+
+        <!-- page 1 : accueil -->
+        <ScrollViewer x:Name="PageWelcome" Grid.Row="1" VerticalScrollBarVisibility="Auto">
+          <StackPanel Margin="28,22,28,20">
+            <Grid>
+              <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <Image x:Name="HeroLogo" Width="64" Height="64" VerticalAlignment="Top"/>
+              <StackPanel Grid.Column="1" Margin="16,2,0,0">
+                <TextBlock FontSize="22" FontWeight="Bold">Votre iPhone virtuel, en un clic</TextBlock>
+                <TextBlock FontSize="13" Foreground="#98989D" TextWrapping="Wrap" Margin="0,5,0,0">L'assistant installe WSL2, construit iOS 27 à partir du firmware d'Apple et installe l'émulateur. Comptez plusieurs heures, presque uniquement de l'attente : vous pouvez fermer la fenêtre, tout reprend où ça s'était arrêté.</TextBlock>
+              </StackPanel>
+            </Grid>
+
+            <TextBlock Text="Emplacement" FontSize="13" FontWeight="SemiBold" Margin="2,22,0,7"/>
+            <Border CornerRadius="10" Background="#2C2C2E" BorderBrush="#14FFFFFF" BorderThickness="1">
+              <StackPanel>
+                <Grid Margin="14,10">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="190"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <StackPanel VerticalAlignment="Center">
+                    <TextBlock Text="Dossier d'installation"/>
+                    <TextBlock Text="Environ 100 Go libres" FontSize="11" Foreground="#98989D"/>
+                  </StackPanel>
+                  <TextBox x:Name="TbDir" Grid.Column="1" Style="{StaticResource Field}" Margin="0,0,10,0"/>
+                  <Button x:Name="BtnDir" Grid.Column="2" Style="{StaticResource Push}" Content="Choisir…"/>
+                </Grid>
+                <Border Height="1" Background="#3A3A3C" Margin="14,0,0,0"/>
+                <Grid Margin="14,10">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="190"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <StackPanel VerticalAlignment="Center">
+                    <TextBlock Text="Firmwares déjà téléchargés"/>
+                    <TextBlock Text="Facultatif · fichiers .ipsw" FontSize="11" Foreground="#98989D"/>
+                  </StackPanel>
+                  <TextBox x:Name="TbFw" Grid.Column="1" Style="{StaticResource Field}" Margin="0,0,10,0"/>
+                  <Button x:Name="BtnFw" Grid.Column="2" Style="{StaticResource Push}" Content="Choisir…"/>
+                </Grid>
+              </StackPanel>
+            </Border>
+
+            <DockPanel Margin="2,22,2,7">
+              <TextBlock Text="Compatibilité de ce PC" FontSize="13" FontWeight="SemiBold"/>
+              <TextBlock x:Name="CheckSummary" FontSize="12" Foreground="#98989D" HorizontalAlignment="Right"/>
+            </DockPanel>
+            <Border CornerRadius="10" Background="#2C2C2E" BorderBrush="#14FFFFFF" BorderThickness="1">
+              <StackPanel x:Name="CheckList"/>
+            </Border>
+          </StackPanel>
+        </ScrollViewer>
+
+        <!-- page 2 : progression -->
+        <Grid x:Name="PageProgress" Grid.Row="1" Margin="28,22,28,12" Visibility="Collapsed">
+          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+          <Border CornerRadius="10" Background="#2C2C2E" BorderBrush="#14FFFFFF" BorderThickness="1" Padding="18,16">
+            <StackPanel>
+              <Grid>
+                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <Grid x:Name="Spinner" Width="18" Height="18" VerticalAlignment="Top" Margin="0,2,12,0">
+                  <Path Data="M9,1.5 A7.5,7.5 0 1 1 1.5,9" Stroke="#98989D" StrokeThickness="2.2" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                        RenderTransformOrigin="0.5,0.5">
+                    <Path.RenderTransform><RotateTransform x:Name="SpinRot"/></Path.RenderTransform>
+                  </Path>
+                </Grid>
+                <TextBlock x:Name="ErrIcon" Text="&#xEA39;" FontFamily="Segoe MDL2 Assets" FontSize="17" Foreground="#FF453A" Margin="0,1,12,0" Visibility="Collapsed"/>
+                <StackPanel Grid.Column="1">
+                  <TextBlock x:Name="StepText" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap">Préparation…</TextBlock>
+                  <TextBlock x:Name="ElapsedText" FontSize="12" Foreground="#98989D" Margin="0,3,0,0"/>
+                </StackPanel>
+                <TextBlock x:Name="PctText" Grid.Column="2" FontSize="22" FontWeight="SemiBold" Foreground="#F5F5F7" Text="0 %" Margin="14,-3,0,0"/>
+              </Grid>
+              <Grid Margin="0,14,0,0" Height="6">
+                <Border x:Name="Track" CornerRadius="3" Background="#48484A"/>
+                <Border x:Name="Fill" CornerRadius="3" HorizontalAlignment="Left" Width="0" ClipToBounds="True">
+                  <Border.Background>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#0A84FF" Offset="0"/><GradientStop Color="#40A0FF" Offset="1"/></LinearGradientBrush>
+                  </Border.Background>
+                  <Rectangle x:Name="Shimmer" Width="120" HorizontalAlignment="Left">
+                    <Rectangle.Fill>
+                      <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                        <GradientStop Color="#00FFFFFF" Offset="0"/><GradientStop Color="#55FFFFFF" Offset="0.5"/><GradientStop Color="#00FFFFFF" Offset="1"/>
+                      </LinearGradientBrush>
+                    </Rectangle.Fill>
+                    <Rectangle.RenderTransform><TranslateTransform x:Name="ShimmerX" X="-120"/></Rectangle.RenderTransform>
+                  </Rectangle>
+                </Border>
+              </Grid>
+              <TextBlock x:Name="LiveText" FontSize="11.5" Foreground="#98989D" Margin="0,10,0,0" TextWrapping="Wrap">Vous pouvez fermer cette fenêtre : la construction continue en arrière-plan.</TextBlock>
+            </StackPanel>
+          </Border>
+
+          <DockPanel Grid.Row="1" Margin="2,20,2,7">
+            <TextBlock Text="Détails" FontSize="13" FontWeight="SemiBold"/>
+            <Button x:Name="BtnLogs" Style="{StaticResource Link}" HorizontalAlignment="Right" Content="Afficher dans l'Explorateur"/>
+          </DockPanel>
+          <Border Grid.Row="2" CornerRadius="10" Background="#141416" BorderBrush="#14FFFFFF" BorderThickness="1">
+            <TextBox x:Name="LogBox" Background="Transparent" BorderThickness="0" Foreground="#C7C7CC" IsReadOnly="True"
+                     FontFamily="SF Mono, Cascadia Mono, Consolas" FontSize="11.5" Padding="12,10" TextWrapping="NoWrap"
+                     VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Hidden"/>
+          </Border>
+        </Grid>
+
+        <!-- page 3 : terminé -->
+        <Grid x:Name="PageDone" Grid.Row="1" Visibility="Collapsed">
+          <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="520">
+            <Grid Width="112" Height="112" HorizontalAlignment="Center">
+              <Border CornerRadius="26" Background="#3B82F6" Opacity="0.45" Margin="8,18,8,-6"><Border.Effect><BlurEffect Radius="24"/></Border.Effect></Border>
+              <Image x:Name="DoneLogo" Width="112" Height="112"/>
+              <Grid Width="34" Height="34" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,-6,-6">
+                <Ellipse Fill="#1E1E20"/><Ellipse Fill="#30D158" Margin="3"/>
+                <TextBlock Text="&#xE73E;" FontFamily="Segoe MDL2 Assets" FontSize="13" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+              </Grid>
+            </Grid>
+            <TextBlock FontSize="22" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,24,0,0">Votre iPhone est prêt</TextBlock>
+            <TextBlock x:Name="DoneText" FontSize="13" Foreground="#98989D" TextWrapping="Wrap" TextAlignment="Center" Margin="0,8,0,0"/>
+            <TextBlock x:Name="DonePath" FontFamily="SF Mono, Cascadia Mono, Consolas" FontSize="12" Foreground="#6E6E73" HorizontalAlignment="Center" Margin="0,12,0,0"/>
+          </StackPanel>
+        </Grid>
+
+        <!-- barre du bas : boutons alignés à droite, comme une feuille macOS -->
+        <Border Grid.Row="2" BorderBrush="#000000" BorderThickness="0,1,0,0" Background="#232326" CornerRadius="0,0,11,0">
+          <Grid Margin="22,12">
+            <StackPanel x:Name="FooterLeft" Orientation="Horizontal">
+              <Button x:Name="BtnRecheck" Style="{StaticResource Push}" Content="Vérifier à nouveau"/>
+              <Button x:Name="BtnFolder" Style="{StaticResource Push}" Content="Ouvrir le dossier" Visibility="Collapsed"/>
+            </StackPanel>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+              <Button x:Name="BtnClose" Style="{StaticResource Push}" Content="Fermer" Margin="0,0,10,0" Visibility="Collapsed"/>
+              <Button x:Name="BtnRetry" Style="{StaticResource Primary}" Content="Réessayer" Visibility="Collapsed"/>
+              <Button x:Name="BtnInstall" Style="{StaticResource Primary}" Content="Installer"/>
+              <Button x:Name="BtnLaunch" Style="{StaticResource Primary}" Content="Lancer l'iPhone" Visibility="Collapsed"/>
+            </StackPanel>
+          </Grid>
+        </Border>
+      </Grid>
+    </Grid>
+    </Border>
+  </Border>
+</Window>
+'@
+
+$win = ConvertFrom-Xaml (Add-Theme $MainXaml)
+$ui = @{}
+foreach ($n in 'Shell','Sidebar','LogoImg','HeroLogo','DoneLogo','StepList','VersionText','TitleBar','ToolbarTitle','ToolbarSub',
+               'BtnMin','BtnX','PageWelcome','TbDir','BtnDir','TbFw','BtnFw','CheckSummary','CheckList','BtnRecheck','BtnInstall',
+               'PageProgress','Spinner','SpinRot','ErrIcon','StepText','ElapsedText','PctText','Track','Fill','Shimmer','ShimmerX',
+               'LiveText','BtnLogs','LogBox','PageDone','DoneText','DonePath','BtnFolder','BtnClose','BtnRetry','BtnLaunch') {
+    $ui[$n] = $win.FindName($n)
 }
-function New-Button($text, $x, $y, $w) {
-    $b = New-Object Windows.Forms.Button
-    $b.Text = $text; $b.Location = New-Object Drawing.Point($x, $y); $b.Size = New-Object Drawing.Size($w, 34)
-    return $b
+foreach ($img in 'LogoImg', 'HeroLogo', 'DoneLogo') { $ui[$img].Source = $Logo }
+$ui.VersionText.Text = "Version $AppVersion · open source"
+$pngIcon = Join-Path $InstallerDir 'assets\logo-256.png'
+if (Test-Path -LiteralPath $pngIcon) { $win.Icon = [Windows.Media.Imaging.BitmapFrame]::Create([Uri]$pngIcon) }
+
+# Déplacer la fenêtre par la barre d'outils ou le haut de la barre latérale.
+$drag = { param($s, $e) if ($e.ButtonState -eq 'Pressed' -and -not ($e.OriginalSource -is [Windows.Controls.Primitives.ButtonBase])) { try { $win.DragMove() } catch { } } }
+$ui.TitleBar.Add_MouseLeftButtonDown($drag)
+$ui.Sidebar.Add_MouseLeftButtonDown($drag)
+$ui.BtnMin.Add_Click({ $win.WindowState = 'Minimized' })
+$ui.BtnX.Add_Click({ $win.Close() })
+
+# ================================================================= alerte façon macOS ===
+function Show-Ask([string]$title, [string]$text, [string]$yes, [string]$no) {
+    $x = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Width="300" SizeToContent="Height" WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" FontFamily="SF Pro Text, Segoe UI Variable Text, Segoe UI" Foreground="#F5F5F7">
+  <Border Margin="20" CornerRadius="12" Background="#2C2C2E" BorderBrush="#26FFFFFF" BorderThickness="1" Padding="18,20,18,16">
+    <Border.Effect><DropShadowEffect BlurRadius="30" ShadowDepth="8" Direction="270" Opacity="0.6"/></Border.Effect>
+    <StackPanel>
+      <Image x:Name="Ico" Width="56" Height="56" HorizontalAlignment="Center"/>
+      <TextBlock FontSize="13" FontWeight="Bold" TextAlignment="Center" TextWrapping="Wrap" Margin="0,12,0,0" Text="$(Esc $title)"/>
+      <TextBlock FontSize="11.5" Foreground="#C7C7CC" TextAlignment="Center" TextWrapping="Wrap" Margin="0,6,0,0" Text="$(Esc $text)"/>
+      <Grid Margin="0,18,0,0">
+        <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="8"/><ColumnDefinition/></Grid.ColumnDefinitions>
+        <Button x:Name="No" Style="{StaticResource Push}" Content="$(Esc $no)" MinWidth="0"/>
+        <Button x:Name="Yes" Grid.Column="2" Style="{StaticResource Primary}" Content="$(Esc $yes)" MinWidth="0" IsDefault="True"/>
+      </Grid>
+    </StackPanel>
+  </Border>
+</Window>
+"@
+    $d = ConvertFrom-Xaml (Add-Theme $x)
+    $d.FindName('Ico').Source = $Logo
+    if ($win.IsVisible) { $d.Owner = $win } else { $d.WindowStartupLocation = 'CenterScreen' }
+    $d.FindName('Yes').Add_Click({ $d.DialogResult = $true })
+    $d.FindName('No').Add_Click({ $d.DialogResult = $false })
+    $d.Add_MouseLeftButtonDown({ try { $d.DragMove() } catch { } })
+    return [bool]$d.ShowDialog()
 }
-function New-Page { $p = New-Object Windows.Forms.Panel; $p.Dock = 'Fill'; $p.Visible = $false; $form.Controls.Add($p); return $p }
 
-# ---------------------------------------------------------------- page 1 : accueil ---
-$pWelcome = New-Page
-$pWelcome.Controls.Add((New-Label 'Installer un iPhone virtuel sur Windows' 24 18 700 34 $fontT))
-$pWelcome.Controls.Add((New-Label ("Cet assistant prépare tout seul un iPhone virtuel (iOS 27) qui tourne dans une fenêtre. " +
-    "iOS n'est pas inclus : il est téléchargé chez Apple et transformé sur votre PC. " +
-    "Comptez plusieurs heures, presque uniquement de l'attente. Vous pouvez fermer cette fenêtre : la construction continue, " +
-    "et l'assistant reprend où il en était quand vous le rouvrez.") 26 58 710 80 $null))
-
-$pWelcome.Controls.Add((New-Label "Dossier d'installation (environ 100 Go) :" 26 146 400 22 $null))
-$tbDir = New-Object Windows.Forms.TextBox
-$tbDir.Location = New-Object Drawing.Point(28, 170); $tbDir.Size = New-Object Drawing.Size(580, 26)
-$pWelcome.Controls.Add($tbDir)
-$btDir = New-Button 'Parcourir...' 618 167 116; $pWelcome.Controls.Add($btDir)
-
-$pWelcome.Controls.Add((New-Label "Firmwares déjà téléchargés (.ipsw), facultatif :" 26 206 500 22 $null))
-$tbFw = New-Object Windows.Forms.TextBox
-$tbFw.Location = New-Object Drawing.Point(28, 230); $tbFw.Size = New-Object Drawing.Size(580, 26)
-$pWelcome.Controls.Add($tbFw)
-$btFw = New-Button 'Parcourir...' 618 227 116; $pWelcome.Controls.Add($btFw)
-
-$lvChecks = New-Object Windows.Forms.ListView
-$lvChecks.View = 'Details'; $lvChecks.FullRowSelect = $true; $lvChecks.HeaderStyle = 'Nonclickable'
-$lvChecks.Location = New-Object Drawing.Point(28, 272); $lvChecks.Size = New-Object Drawing.Size(706, 236)
-[void]$lvChecks.Columns.Add('', 34); [void]$lvChecks.Columns.Add('Vérification', 130); [void]$lvChecks.Columns.Add('Résultat', 520)
-$pWelcome.Controls.Add($lvChecks)
-
-$btInstall = New-Button 'Installer' 498 530 116; $pWelcome.Controls.Add($btInstall)
-$btQuit = New-Button 'Quitter' 618 530 116; $pWelcome.Controls.Add($btQuit)
-$btRecheck = New-Button 'Vérifier à nouveau' 28 530 170; $pWelcome.Controls.Add($btRecheck)
-
-function Update-Checks {
-    $script:State.installDir = $tbDir.Text.Trim()
-    $script:State.firmwareDir = $tbFw.Text.Trim()
-    $form.Cursor = 'WaitCursor'
-    $checks = Get-Checks $script:State.installDir
-    $form.Cursor = 'Default'
-    $lvChecks.Items.Clear()
-    $blocking = $false
-    foreach ($c in $checks) {
-        $mark = switch ($c.Level) { 'ok' { [string][char]0x2714 } 'warn' { '!' } default { [string][char]0x2716 } }
-        $it = New-Object Windows.Forms.ListViewItem($mark)
-        [void]$it.SubItems.Add($c.Name); [void]$it.SubItems.Add($c.Detail)
-        $it.ForeColor = switch ($c.Level) { 'ok' { [Drawing.Color]::DarkGreen } 'warn' { [Drawing.Color]::DarkOrange } default { [Drawing.Color]::Firebrick } }
-        $it.ToolTipText = $c.Detail
-        [void]$lvChecks.Items.Add($it)
-        if ($c.Level -eq 'fail') { $blocking = $true }
-    }
-    $lvChecks.ShowItemToolTips = $true
-    $btInstall.Enabled = -not $blocking
-}
-$btRecheck.Add_Click({ Update-Checks })
-$btQuit.Add_Click({ $form.Close() })
-$btDir.Add_Click({
-    $dlg = New-Object Windows.Forms.FolderBrowserDialog
-    $dlg.Description = "Dossier d'installation (prévoir environ 100 Go libres)"
-    if ($dlg.ShowDialog() -eq 'OK') { $tbDir.Text = Join-Path $dlg.SelectedPath 'vphone'; Update-Checks }
-})
-$btFw.Add_Click({
-    $dlg = New-Object Windows.Forms.FolderBrowserDialog
-    $dlg.Description = 'Dossier contenant iPhone17,3_27.0.1_24A446_Restore.ipsw (et cloudOS*.ipsw)'
-    if ($dlg.ShowDialog() -eq 'OK') { $tbFw.Text = $dlg.SelectedPath; Update-Checks }
-})
-
-# ------------------------------------------------------------- page 2 : progression ---
-$pProg = New-Page
-$lbProgTitle = New-Label "Installation en cours" 24 18 700 34 $fontT; $pProg.Controls.Add($lbProgTitle)
-$lbStep = New-Label '' 26 66 710 24 (New-Object Drawing.Font('Segoe UI Semibold', 11)); $pProg.Controls.Add($lbStep)
-$bar = New-Object Windows.Forms.ProgressBar
-$bar.Location = New-Object Drawing.Point(28, 98); $bar.Size = New-Object Drawing.Size(706, 24); $bar.Maximum = 100
-$pProg.Controls.Add($bar)
-$lbPct = New-Label '' 26 128 710 22 $null; $pProg.Controls.Add($lbPct)
-$lbHint = New-Label ("Vous pouvez fermer cette fenêtre : la construction continue en arrière-plan. " +
-    "Rouvrez l'assistant pour suivre la progression.") 26 154 710 42 $null
-$lbHint.ForeColor = [Drawing.Color]::DimGray; $pProg.Controls.Add($lbHint)
-$tbLog = New-Object Windows.Forms.TextBox
-$tbLog.Multiline = $true; $tbLog.ReadOnly = $true; $tbLog.ScrollBars = 'Vertical'; $tbLog.WordWrap = $false
-$tbLog.Font = New-Object Drawing.Font('Consolas', 8.5)
-$tbLog.Location = New-Object Drawing.Point(28, 202); $tbLog.Size = New-Object Drawing.Size(706, 312)
-$pProg.Controls.Add($tbLog)
-$btLogs = New-Button 'Ouvrir les journaux' 28 530 170; $pProg.Controls.Add($btLogs)
-$btRetry = New-Button 'Réessayer' 498 530 116; $btRetry.Visible = $false; $pProg.Controls.Add($btRetry)
-$btClose = New-Button 'Fermer' 618 530 116; $pProg.Controls.Add($btClose)
-$btLogs.Add_Click({ $d = Join-Path $script:State.installDir 'logs'; if (Test-Path $d) { Start-Process explorer.exe $d } })
-$btClose.Add_Click({ $form.Close() })
-
-# ------------------------------------------------------------------- page 3 : fini ---
-$pDone = New-Page
-$pDone.Controls.Add((New-Label "L'iPhone virtuel est prêt" 24 18 700 34 $fontT))
-$lbDone = New-Label '' 26 66 710 120 $null; $pDone.Controls.Add($lbDone)
-$btLaunch = New-Button "Lancer l'iPhone" 478 530 136; $pDone.Controls.Add($btLaunch)
-$btDoneClose = New-Button 'Fermer' 618 530 116; $pDone.Controls.Add($btDoneClose)
-$btDoneClose.Add_Click({ $form.Close() })
-
-function Show-Page($p) { foreach ($x in @($pWelcome, $pProg, $pDone)) { $x.Visible = ($x -eq $p) } }
-
-# ===================================================================== les étapes ===
-# Chaque étape : Key, Text, Pct, Run. Run renvoie un Process (étape longue, suivie par le
-# minuteur) ou $null (déjà faite / terminée tout de suite). Les étapes sont rejouables : une
-# reprise (après redémarrage, fermeture...) les reprend depuis la première.
-function Get-Paths {
-    $dir = $script:State.installDir
-    return @{
-        dir = $dir; logs = (Join-Path $dir 'logs'); vm = (Join-Path $dir 'vm'); wsl = (Join-Path $dir 'wsl')
-        vmFolder = (Join-Path (Join-Path $dir 'vm') 'ios27')
-    }
-}
-function Wsl-Args([string]$user, [string]$cmd) { return "-d $Distro -u $user --exec bash -c `"$cmd`"" }
-
-$Steps = @(
-    @{ Key = 'wsl'; Text = 'Vérification de WSL2'; Pct = 0; Run = {
-        if (Test-WslReady) { return $null }
-        $ans = [Windows.Forms.MessageBox]::Show(
-            "WSL2 doit être installé. Windows va demander les droits administrateur, puis il faudra redémarrer le PC. " +
-            "L'assistant se rouvrira tout seul après le redémarrage.`n`nContinuer ?", $AppTitle, 'OKCancel', 'Information')
-        if ($ans -ne 'OK') { throw 'installation de WSL2 annulée' }
-        $p = Start-Process -FilePath 'wsl.exe' -ArgumentList '--install --no-distribution' -Verb RunAs -Wait -PassThru
-        if ($p.ExitCode -ne 0) { throw "wsl --install a échoué (code $($p.ExitCode))" }
-        $cmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "{0}" -Resume' -f $PSCommandPath
-        New-Item -Path $RunOnceKey -Force | Out-Null
-        Set-ItemProperty -Path $RunOnceKey -Name 'vphone-installer' -Value $cmd
-        $script:State.step = 'wsl'; Save-State
-        $r = [Windows.Forms.MessageBox]::Show('WSL2 est installé. Redémarrer maintenant ?', $AppTitle, 'YesNo', 'Question')
-        if ($r -eq 'Yes') { Restart-Computer }
-        return 'stop'
-    } },
-    @{ Key = 'distro'; Text = "Installation d'Ubuntu (distribution dédiée)"; Pct = 0; Run = {
-        if ((Get-WslDistros) -contains $Distro) { return $null }
-        $P = Get-Paths
-        [void](New-Item -ItemType Directory -Force -Path $P.wsl, $P.logs)
-        return Invoke-Hidden 'wsl.exe' ("--install -d $UbuntuImage --name $Distro --location `"$($P.wsl)`" --no-launch --web-download") `
-            (Join-Path $P.logs 'wsl-install.log')
-    } },
-    @{ Key = 'prepare'; Text = 'Configuration de la distribution'; Pct = 1; Run = {
-        if (-not ((Get-WslDistros) -contains $Distro)) { throw "la distribution $Distro n'a pas été créée (voir logs\wsl-install.log)" }
-        if ($Distro -ne 'vphone-builder') { return $null }   # distribution de l'utilisateur : on n'y touche pas
-        $P = Get-Paths
-        $src = ConvertTo-WslPath (Join-Path $BackendDir 'prepare-distro.sh')
-        return Invoke-Hidden 'wsl.exe' (Wsl-Args 'root' "tr -d '\r' < '$src' | bash -s $BuildUser") (Join-Path $P.logs 'prepare.log')
-    } },
-    @{ Key = 'restart'; Text = 'Redémarrage de la distribution'; Pct = 1; Run = {
-        if ($Distro -eq 'vphone-builder') { [void](Invoke-HiddenWait 'wsl.exe' "--terminate $Distro") }
-        return $null
-    } },
-    @{ Key = 'backend'; Text = 'Copie des scripts de construction'; Pct = 1; Run = {
-        $P = Get-Paths
-        $src = ConvertTo-WslPath $BackendDir
-        $cmd = "mkdir -p ~/vphone-installer && cd '$src' && for f in *.sh; do tr -d '\r' < `$f > ~/vphone-installer/`$f; done && chmod +x ~/vphone-installer/*.sh"
-        return Invoke-Hidden 'wsl.exe' (Wsl-Args $BuildUser $cmd) (Join-Path $P.logs 'backend.log')
-    } },
-    @{ Key = 'build'; Text = 'Construction'; Pct = 1; Run = {
-        $P = Get-Paths
-        [void](New-Item -ItemType Directory -Force -Path $P.vm, $P.logs)
-        $fw = Find-Firmware $script:State.firmwareDir
-        $a = "-d $Distro -u $BuildUser --exec bash /home/$BuildUser/vphone-installer/vphone-build.sh"
-        $a += " --out `"$(ConvertTo-WslPath $P.vm)`" --status-dir `"$(ConvertTo-WslPath $P.logs)`""
-        if ($fw.ipsw)    { $a += " --ipsw `"$(ConvertTo-WslPath $fw.ipsw)`"" }
-        if ($fw.cloudos) { $a += " --cloudos `"$(ConvertTo-WslPath $fw.cloudos)`"" }
-        # Un build déjà en cours (assistant rouvert) : on suit son journal, sans en relancer un.
-        $running = Invoke-HiddenWait 'wsl.exe' (Wsl-Args $BuildUser 'pgrep -f [v]phone-build.sh >/dev/null')
-        if ($running -eq 0) { return 'attach' }
-        # Nouveau build : on ignore la fin des journaux des essais précédents (anciens @@FAILED).
-        $log = Join-Path $P.logs 'build.log'
-        $script:LogPos = if (Test-Path -LiteralPath $log) { (Get-Item -LiteralPath $log).Length } else { 0L }
-        $script:BuildPct = 0; $script:BuildResult = $null
-        return Invoke-Hidden 'wsl.exe' $a $null
-    } },
-    @{ Key = 'windows'; Text = 'Installation de vphone-windows'; Pct = 98; Run = {
-        if (Find-VphoneWindows) { return $null }
-        $P = Get-Paths
-        $ps = Join-Path $PSScriptRoot 'Install-VphoneWindows.ps1'
-        return Invoke-Hidden 'powershell.exe' ("-NoProfile -ExecutionPolicy Bypass -File `"$ps`" -Log `"$(Join-Path $P.logs 'vphone-windows.log')`"") $null
-    } },
-    @{ Key = 'finish'; Text = 'Finalisation'; Pct = 100; Run = {
-        $P = Get-Paths
-        $saved = Join-Path $env:APPDATA 'vphone-windows\vm-folder.txt'
-        [void](New-Item -ItemType Directory -Force -Path (Split-Path $saved -Parent))
-        Set-Content -LiteralPath $saved -Value $P.vmFolder -Encoding UTF8
-        Remove-ItemProperty -Path $RunOnceKey -Name 'vphone-installer' -ErrorAction SilentlyContinue
-        return $null
-    } }
+# ============================================================ barre latérale : étapes ===
+$Phases = @(
+    @{ key = 'check';   title = 'Vérifications' },
+    @{ key = 'wsl';     title = 'WSL2' },
+    @{ key = 'ubuntu';  title = 'Ubuntu dédié' },
+    @{ key = 'tools';   title = 'Outils de build' },
+    @{ key = 'ios';     title = 'Firmware iOS' },
+    @{ key = 'install'; title = 'Installation d''iOS' },
+    @{ key = 'boot';    title = 'Premier démarrage' },
+    @{ key = 'ready';   title = 'Prêt' }
 )
+$PhaseUi = @{}
+for ($i = 0; $i -lt $Phases.Count; $i++) {
+    $p = $Phases[$i]
+    $el = ConvertFrom-Xaml @"
+<Border xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Name="Row" CornerRadius="6" Padding="10,6" Margin="0,1">
+  <StackPanel Orientation="Horizontal">
+    <TextBlock x:Name="Ico" FontFamily="Segoe MDL2 Assets" FontSize="13" Width="18" VerticalAlignment="Center" TextAlignment="Center"/>
+    <TextBlock x:Name="Title" Text="$(Esc $p.title)" FontSize="13" Margin="9,0,0,0" VerticalAlignment="Center"/>
+  </StackPanel>
+</Border>
+"@
+    [void]$ui.StepList.Children.Add($el)
+    $PhaseUi[$p.key] = @{ Row = $el; Ico = $el.FindName('Ico'); Title = $el.FindName('Title'); Index = $i }
+}
+$script:CurrentPhase = 'check'
+function Set-Phase([string]$key, [string]$state = 'active') {
+    # state : active | error | done. Les phases avant $key sont faites.
+    $script:CurrentPhase = $key
+    $idx = $PhaseUi[$key].Index
+    foreach ($k in $PhaseUi.Keys) {
+        $u = $PhaseUi[$k]
+        $u.Row.Background = $null
+        $u.Title.Foreground = Brush '#F5F5F7'; $u.Title.FontWeight = 'Normal'
+        if ($u.Index -lt $idx -or ($u.Index -eq $idx -and $state -eq 'done')) {
+            $u.Ico.Text = [string][char]0xEC61; $u.Ico.Foreground = Brush '#30D158'
+        } elseif ($u.Index -eq $idx) {
+            if ($state -eq 'error') {
+                $u.Ico.Text = [string][char]0xEA39; $u.Ico.Foreground = Brush '#FF453A'
+                $u.Row.Background = Brush '#3AFF453A'
+            } else {
+                $u.Ico.Text = [string][char]0xEA3B; $u.Ico.Foreground = Brush '#FFFFFF'
+                $u.Row.Background = Brush '#0A6CDB'; $u.Title.FontWeight = 'SemiBold'
+            }
+        } else {
+            $u.Ico.Text = [string][char]0xEA3A; $u.Ico.Foreground = Brush '#6E6E73'
+            $u.Title.Foreground = Brush '#98989D'
+        }
+    }
+}
+function Get-PhaseFor([string]$stepKey, [int]$pct) {
+    switch ($stepKey) {
+        'wsl' { return 'wsl' }
+        { $_ -in 'distro', 'prepare', 'restart', 'backend' } { return 'ubuntu' }
+        'build' {
+            if ($pct -lt 28) { return 'tools' }
+            if ($pct -lt 57) { return 'ios' }
+            if ($pct -lt 76) { return 'install' }
+            return 'boot'
+        }
+        default { return 'ready' }
+    }
+}
 
+# ======================================================== vérifications (liste groupée) ===
+# Icône de catégorie : carré arrondi coloré, comme dans les Réglages de macOS.
+$CheckIcon = @{
+    'Windows'         = @(0xE770, '#0A84FF', '#0060DF'); 'Mémoire'         = @(0xE81E, '#30D158', '#1FA347')
+    'Processeur'      = @(0xE945, '#FF9F0A', '#E07800'); 'Virtualisation'  = @(0xE713, '#8E8E93', '#636366')
+    'Carte graphique' = @(0xE7F4, '#BF5AF2', '#9338C9'); 'Espace disque'   = @(0xEDA2, '#64D2FF', '#2FA8E0')
+    'WSL2'            = @(0xE756, '#5E5CE6', '#4240C4'); 'Firmware iOS'    = @(0xE8EA, '#FF375F', '#D91A45')
+}
+function New-CheckRow($c, [bool]$last) {
+    $col = switch ($c.Level) { 'ok' { '#30D158' } 'warn' { '#FF9F0A' } default { '#FF453A' } }
+    $lbl = switch ($c.Level) { 'ok' { 'OK' } 'warn' { 'Attention' } default { 'Bloquant' } }
+    $sg  = switch ($c.Level) { 'ok' { '&#xEC61;' } 'warn' { '&#xE7BA;' } default { '&#xEA39;' } }
+    $ic = if ($CheckIcon.ContainsKey($c.Name)) { $CheckIcon[$c.Name] } else { @(0xE946, '#8E8E93', '#636366') }
+    $sep = if ($last) { '' } else { '<Border Height="1" Background="#3A3A3C" Margin="56,0,0,0" VerticalAlignment="Bottom" Grid.ColumnSpan="3"/>' }
+    return ConvertFrom-Xaml @"
+<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" ToolTip="$(Esc $c.Detail)">
+  <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+  <Border Width="28" Height="28" CornerRadius="7" Margin="14,9,14,9" VerticalAlignment="Top">
+    <Border.Background>
+      <LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="$($ic[1])" Offset="0"/><GradientStop Color="$($ic[2])" Offset="1"/></LinearGradientBrush>
+    </Border.Background>
+    <TextBlock Text="$('&#x{0:X};' -f $ic[0])" FontFamily="Segoe MDL2 Assets" FontSize="14" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+  </Border>
+  <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,8,12,8">
+    <TextBlock Text="$(Esc $c.Name)" FontSize="13" Foreground="#F5F5F7"/>
+    <TextBlock Text="$(Esc $c.Detail)" FontSize="11.5" Foreground="#98989D" TextWrapping="Wrap" Margin="0,1,0,0"/>
+  </StackPanel>
+  <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,16,0">
+    <TextBlock Text="$lbl" FontSize="12" Foreground="#98989D" VerticalAlignment="Center"/>
+    <TextBlock Text="$sg" FontFamily="Segoe MDL2 Assets" FontSize="14" Foreground="$col" Margin="7,0,0,0" VerticalAlignment="Center"/>
+  </StackPanel>
+  $sep
+</Grid>
+"@
+}
+function Update-Checks {
+    $script:State.installDir = $ui.TbDir.Text.Trim()
+    $script:State.firmwareDir = $ui.TbFw.Text.Trim()
+    $win.Cursor = [Windows.Input.Cursors]::Wait
+    $checks = @(Get-Checks $script:State.installDir)
+    $win.Cursor = $null
+    $ui.CheckList.Children.Clear()
+    $fails = 0; $warns = 0
+    for ($i = 0; $i -lt $checks.Count; $i++) {
+        $c = $checks[$i]
+        [void]$ui.CheckList.Children.Add((New-CheckRow $c ($i -eq $checks.Count - 1)))
+        if ($c.Level -eq 'fail') { $fails++ } elseif ($c.Level -eq 'warn') { $warns++ }
+    }
+    $ui.CheckSummary.Text = if ($fails) { "$fails point(s) bloquant(s)" } elseif ($warns) { "Prêt · $warns avertissement(s)" } else { 'Tout est prêt' }
+    $ui.BtnInstall.IsEnabled = ($fails -eq 0)
+}
+function Select-Folder([string]$desc) {
+    $dlg = New-Object Windows.Forms.FolderBrowserDialog
+    $dlg.Description = $desc
+    if ($dlg.ShowDialog() -eq 'OK') { return $dlg.SelectedPath }
+    return $null
+}
+$ui.BtnRecheck.Add_Click({ Update-Checks })
+$ui.BtnDir.Add_Click({ $p = Select-Folder "Dossier d'installation (prévoir environ 100 Go libres)"; if ($p) { $ui.TbDir.Text = Join-Path $p 'vphone'; Update-Checks } })
+$ui.BtnFw.Add_Click({ $p = Select-Folder 'Dossier contenant iPhone17,3_27.0.1_24A446_Restore.ipsw (et cloudOS*.ipsw)'; if ($p) { $ui.TbFw.Text = $p; Update-Checks } })
+
+# ========================================================================= pages ===
+function Show-Page([string]$name) {
+    foreach ($p in 'PageWelcome', 'PageProgress', 'PageDone') {
+        $ui[$p].Visibility = if ($p -eq $name) { 'Visible' } else { 'Collapsed' }
+    }
+    $vis = @{ BtnRecheck = 'PageWelcome'; BtnInstall = 'PageWelcome'; BtnClose = 'PageProgress'; BtnFolder = 'PageDone'; BtnLaunch = 'PageDone' }
+    foreach ($b in $vis.Keys) { $ui[$b].Visibility = if ($vis[$b] -eq $name) { 'Visible' } else { 'Collapsed' } }
+    $ui.BtnRetry.Visibility = 'Collapsed'
+    switch ($name) {
+        'PageWelcome'  { $ui.ToolbarTitle.Text = 'Bienvenue'; $ui.ToolbarSub.Text = 'iOS 27 · iPhone 16 · vphone-windows'; Set-Phase 'check' }
+        'PageProgress' { $ui.ToolbarTitle.Text = 'Installation'; $ui.ToolbarSub.Text = '' }
+        'PageDone'     { $ui.ToolbarTitle.Text = 'Terminé'; $ui.ToolbarSub.Text = '' }
+    }
+}
+$script:ShownPct = 0
+function Set-Progress([int]$pct) {
+    $pct = [math]::Max(0, [math]::Min(100, $pct))
+    $ui.PctText.Text = "$pct %"
+    $w = $ui.Track.ActualWidth
+    if ($w -gt 0) { $ui.Fill.Width = [math]::Max(6, $w * $pct / 100) }
+    $script:ShownPct = $pct
+}
+$ui.Track.Add_SizeChanged({ Set-Progress $script:ShownPct })
+
+# animations : reflet de la barre et indicateur d'activité
+$shimmer = New-Object Windows.Media.Animation.DoubleAnimation(-120, 800, [TimeSpan]::FromSeconds(2.0))
+$shimmer.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever
+$ui.ShimmerX.BeginAnimation([Windows.Media.TranslateTransform]::XProperty, $shimmer)
+$spin = New-Object Windows.Media.Animation.DoubleAnimation(0, 360, [TimeSpan]::FromSeconds(0.9))
+$spin.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever
+$ui.SpinRot.BeginAnimation([Windows.Media.RotateTransform]::AngleProperty, $spin)
+
+function Set-Live([string]$mode) {
+    if ($mode -eq 'run') {
+        $ui.Spinner.Visibility = 'Visible'; $ui.ErrIcon.Visibility = 'Collapsed'; $ui.Shimmer.Visibility = 'Visible'
+        $ui.StepText.Foreground = Brush '#F5F5F7'
+        $ui.LiveText.Text = 'Vous pouvez fermer cette fenêtre : la construction continue en arrière-plan.'
+    } else {
+        $ui.Spinner.Visibility = 'Collapsed'; $ui.ErrIcon.Visibility = 'Visible'; $ui.Shimmer.Visibility = 'Collapsed'
+        $ui.StepText.Foreground = Brush '#FF6961'
+        $ui.LiveText.Text = '« Réessayer » reprend à la dernière étape réussie : rien n''est refait inutilement.'
+    }
+}
+
+# ==================================================================== machine à étapes ===
 $script:StepIndex = 0
 $script:Proc = $null
 $script:Attached = $false
 $script:Started = Get-Date
-$timer = New-Object Windows.Forms.Timer
-$timer.Interval = 2000
+$timer = New-Object Windows.Threading.DispatcherTimer
+$timer.Interval = [TimeSpan]::FromSeconds(2)
 
 function Set-Failed([string]$msg) {
     $timer.Stop()
-    $lbProgTitle.Text = 'Installation interrompue'
-    $lbStep.Text = $msg; $lbStep.ForeColor = [Drawing.Color]::Firebrick
-    $btRetry.Visible = $true
+    Set-Live 'error'
+    $ui.StepText.Text = $msg
+    $ui.BtnRetry.Visibility = 'Visible'
+    $ui.ToolbarTitle.Text = 'Installation interrompue'
+    Set-Phase $script:CurrentPhase 'error'
     $script:State.phase = 'failed'; Save-State
 }
 function Start-Steps {
-    $btRetry.Visible = $false; $lbStep.ForeColor = [Drawing.Color]::Black
-    $lbProgTitle.Text = 'Installation en cours'
+    Show-Page 'PageProgress'
+    Set-Live 'run'
     $script:StepIndex = 0; $script:Proc = $null; $script:Attached = $false
     $script:BuildResult = $null
     $script:State.phase = 'running'; Save-State
-    Show-Page $pProg
     $timer.Start()
     Step-Machine
 }
-$btRetry.Add_Click({ Start-Steps })
-
+function Update-Elapsed {
+    $el = (Get-Date) - $script:Started
+    $ui.ElapsedText.Text = '{0:%h} h {0:mm} min depuis l''ouverture de l''assistant' -f $el
+}
 function Update-BuildView {
     $P = Get-Paths
     Read-BuildLog (Join-Path $P.logs 'build.log')
-    if ($script:BuildText) { $lbStep.Text = $script:BuildText }
-    $bar.Value = [math]::Max(1, [math]::Min(97, $script:BuildPct))
-    $el = (Get-Date) - $script:Started
-    $lbPct.Text = '{0} %  -  {1:%h} h {1:mm} min écoulées depuis l''ouverture de cette fenêtre' -f $bar.Value, $el
-    $tbLog.Lines = $script:LogTail.ToArray()
-    $tbLog.SelectionStart = $tbLog.TextLength; $tbLog.ScrollToCaret()
+    if ($script:BuildText) { $ui.StepText.Text = $script:BuildText }
+    Set-Progress ([math]::Max(1, [math]::Min(97, $script:BuildPct)))
+    Set-Phase (Get-PhaseFor 'build' $script:BuildPct)
+    Update-Elapsed
+    $atEnd = ($ui.LogBox.VerticalOffset + $ui.LogBox.ViewportHeight) -ge ($ui.LogBox.ExtentHeight - 4)
+    $ui.LogBox.Text = ($script:LogTail.ToArray() -join "`n")
+    if ($atEnd) { $ui.LogBox.ScrollToEnd() }
 }
-
 function Step-Machine {
     try {
         while ($script:StepIndex -lt $Steps.Count) {
@@ -543,55 +664,136 @@ function Step-Machine {
                 return
             }
             if ($script:Proc) {
+                Update-Elapsed
                 if (-not $script:Proc.HasExited) { return }
                 $code = $script:Proc.ExitCode
                 $script:Proc = $null
                 if ($code -ne 0) { throw "Étape « $($s.Text) » : échec (code $code). Voir le dossier des journaux." }
                 $script:StepIndex++; continue
             }
-            $lbStep.Text = $s.Text
-            if ($s.Key -ne 'build') { $bar.Value = [math]::Max($bar.Value, $s.Pct) }
+            $ui.StepText.Text = $s.Text
+            Set-Phase (Get-PhaseFor $s.Key $script:BuildPct)
+            if ($s.Key -ne 'build') { Set-Progress ([math]::Max($script:ShownPct, $s.Pct)) }
             $script:State.step = $s.Key; Save-State
             $r = & $s.Run
-            if ($r -eq 'stop') { $timer.Stop(); $form.Close(); return }
+            if ($r -eq 'stop') { $timer.Stop(); $win.Close(); return }
             if ($r -eq 'attach') { $script:Attached = $true; return }
             if ($r) { $script:Proc = $r; return }
             $script:StepIndex++
         }
-        # Toutes les étapes sont faites.
         $timer.Stop()
         $script:State.phase = 'done'; Save-State
-        $P = Get-Paths
-        $lbDone.Text = "Le dossier téléphone est dans :`n$($P.vmFolder)`n`n" +
-            "Le premier démarrage prend environ une minute (plus sur un processeur ancien). " +
-            "Ensuite, lancez l'iPhone depuis le menu Démarrer : « vphone-windows »."
-        Show-Page $pDone
+        Show-Done
     } catch {
         Set-Failed $_.Exception.Message
     }
 }
+function Show-Done {
+    $P = Get-Paths
+    $ui.DoneText.Text = "Le premier démarrage prend environ une minute (plus sur un processeur ancien). Vous le retrouverez ensuite dans le menu Démarrer : « vphone-windows »."
+    $ui.DonePath.Text = $P.vmFolder
+    Set-Progress 100
+    Set-Phase 'ready' 'done'
+    Show-Page 'PageDone'
+}
 $timer.Add_Tick({ Step-Machine })
 
-$btLaunch.Add_Click({
+$ui.BtnRetry.Add_Click({ Start-Steps })
+$ui.BtnClose.Add_Click({ $win.Close() })
+$ui.BtnLogs.Add_Click({ $d = Join-Path $script:State.installDir 'logs'; if (Test-Path -LiteralPath $d) { Start-Process explorer.exe $d } })
+$ui.BtnFolder.Add_Click({ $P = Get-Paths; if (Test-Path -LiteralPath $P.vmFolder) { Start-Process explorer.exe $P.vmFolder } })
+$ui.BtnLaunch.Add_Click({
     $cmd = Find-VphoneWindows
-    if (-not $cmd) { [void][Windows.Forms.MessageBox]::Show("vphone-windows est introuvable.", $AppTitle); return }
+    if (-not $cmd) { [void](Show-Ask 'vphone-windows est introuvable' "L'émulateur n'est pas installé. Relancez l'assistant pour l'installer." 'OK' 'Fermer'); return }
     $P = Get-Paths
     Start-Process -FilePath $cmd -ArgumentList @('-VM', "`"$($P.vmFolder)`"") -WindowStyle Hidden
 })
-
-$btInstall.Add_Click({
-    $script:State.installDir = $tbDir.Text.Trim()
-    $script:State.firmwareDir = $tbFw.Text.Trim()
+$ui.BtnInstall.Add_Click({
+    $script:State.installDir = $ui.TbDir.Text.Trim()
+    $script:State.firmwareDir = $ui.TbFw.Text.Trim()
     Save-State
     Start-Steps
 })
 
+# ====================================================================== captures ===
+# -Screenshot : rend chaque page avec des données de démonstration (rien n'est exécuté).
+function Save-Png([string]$path) {
+    $win.UpdateLayout()
+    $scale = 1.5
+    $w = [int]($win.ActualWidth * $scale); $h = [int]($win.ActualHeight * $scale)
+    $dpi = [double](96 * $scale)
+    $rtb = [Windows.Media.Imaging.RenderTargetBitmap]::new($w, $h, $dpi, $dpi, [Windows.Media.PixelFormats]::Pbgra32)
+    $rtb.Render($win.Content)
+    $enc = New-Object Windows.Media.Imaging.PngBitmapEncoder
+    $enc.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($rtb))
+    $fs = [IO.File]::Create($path); try { $enc.Save($fs) } finally { $fs.Close() }
+}
+function Invoke-Screenshots([string]$dir) {
+    [void](New-Item -ItemType Directory -Force -Path $dir)
+    Show-Page 'PageWelcome'; Update-Checks
+    Save-Png (Join-Path $dir 'welcome.png')
+    Show-Page 'PageProgress'; Set-Live 'run'
+    $ui.StepText.Text = "Restauration d'iOS dans le disque virtuel (30 à 60 min)"
+    $ui.ElapsedText.Text = '2 h 47 min depuis l''ouverture de l''assistant'
+    Set-Phase 'install'
+    $win.UpdateLayout(); Set-Progress 61
+    $ui.LogBox.Text = @(
+        '==> [15:21:04] Building the iPhone (several hours, mostly waiting)',
+        '==>   • sanity  (already done)', '==>   • firmware  (already done)', '==>   • gpu-driver  (already done)',
+        '==> ▶ prepare', '==> ▶ patch', '==> ▶ restore', '+ vphone-cli restore -l devices ios27 --ecid 0x2316… -v',
+        'Sending FirmwareUpdaterPreflight response', 'Updating Savage (60)', 'Requesting EAN Data (74)',
+        'Restoring image (13)', 'Done sending filesystem', 'Verifying restore (14)') -join "`n"
+    $ui.ShimmerX.BeginAnimation([Windows.Media.TranslateTransform]::XProperty, $null); $ui.ShimmerX.X = 260
+    $ui.SpinRot.BeginAnimation([Windows.Media.RotateTransform]::AngleProperty, $null)
+    Save-Png (Join-Path $dir 'progress.png')
+    $script:State.installDir = 'G:\vphone'
+    Show-Done
+    Save-Png (Join-Path $dir 'done.png')
+    [void](Show-AskPreview (Join-Path $dir 'alert.png'))
+}
+function Show-AskPreview([string]$path) {
+    # Capture de l'alerte « Installer WSL2 » sans l'afficher.
+    $x = Add-Theme (@"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Width="340" SizeToContent="Height" WindowStyle="None" AllowsTransparency="True" Background="#1E1E20" ShowInTaskbar="False"
+        FontFamily="SF Pro Text, Segoe UI Variable Text, Segoe UI" Foreground="#F5F5F7" Left="-4000" Top="-4000">
+  <Border Margin="20" CornerRadius="12" Background="#2C2C2E" BorderBrush="#26FFFFFF" BorderThickness="1" Padding="18,20,18,16">
+    <StackPanel>
+      <Image x:Name="Ico" Width="56" Height="56" HorizontalAlignment="Center"/>
+      <TextBlock FontSize="13" FontWeight="Bold" TextAlignment="Center" Margin="0,12,0,0" Text="Installer WSL2"/>
+      <TextBlock FontSize="11.5" Foreground="#C7C7CC" TextAlignment="Center" TextWrapping="Wrap" Margin="0,6,0,0" Text="Windows va demander les droits administrateur, puis il faudra redémarrer le PC. L'assistant se rouvrira tout seul après le redémarrage."/>
+      <Grid Margin="0,18,0,0">
+        <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="8"/><ColumnDefinition/></Grid.ColumnDefinitions>
+        <Button Style="{StaticResource Push}" Content="Annuler" MinWidth="0"/>
+        <Button Grid.Column="2" Style="{StaticResource Primary}" Content="Installer WSL2" MinWidth="0"/>
+      </Grid>
+    </StackPanel>
+  </Border>
+</Window>
+"@)
+    $d = ConvertFrom-Xaml $x
+    $d.FindName('Ico').Source = $Logo
+    $d.Show(); $d.UpdateLayout()
+    $scale = 1.5; $dpi = [double](96 * $scale)
+    $rtb = [Windows.Media.Imaging.RenderTargetBitmap]::new([int]($d.ActualWidth * $scale), [int]($d.ActualHeight * $scale), $dpi, $dpi, [Windows.Media.PixelFormats]::Pbgra32)
+    $rtb.Render($d.Content)
+    $enc = New-Object Windows.Media.Imaging.PngBitmapEncoder
+    $enc.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($rtb))
+    $fs = [IO.File]::Create($path); try { $enc.Save($fs) } finally { $fs.Close() }
+    $d.Close()
+}
+
 # ======================================================================= démarrage ===
-$tbDir.Text = if ($script:State.installDir) { $script:State.installDir } else { Get-BestInstallDir }
-$tbFw.Text = $script:State.firmwareDir
-$form.Add_Shown({
+$ui.TbDir.Text = if ($script:State.installDir) { $script:State.installDir } else { Get-BestInstallDir }
+$ui.TbFw.Text = $script:State.firmwareDir
+$win.Add_ContentRendered({
+    if ($Screenshot) {
+        try { Invoke-Screenshots $Screenshot } catch { [Console]::Error.WriteLine("$($_.Exception.Message)`n$($_.ScriptStackTrace)") } finally { $win.Close() }
+        return
+    }
     if ($script:State.phase -eq 'running' -or $Resume) { Start-Steps }
-    elseif ($script:State.phase -eq 'done') { $script:StepIndex = $Steps.Count; Step-Machine }
-    else { Show-Page $pWelcome; Update-Checks }
+    elseif ($script:State.phase -eq 'done') { Show-Done }
+    else { Show-Page 'PageWelcome'; Update-Checks }
 })
-[void]$form.ShowDialog()
+Show-Page 'PageWelcome'
+[void]$win.ShowDialog()
