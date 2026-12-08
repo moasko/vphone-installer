@@ -34,7 +34,16 @@ function Invoke-Hidden([string]$exe, [string]$arguments, [string]$log) {
     # Lance un processus sans fenêtre ; renvoie l'objet Process (non bloquant).
     $psi = @{ FilePath = $exe; ArgumentList = $arguments; WindowStyle = 'Hidden'; PassThru = $true }
     if ($log) { $psi.RedirectStandardOutput = $log; $psi.RedirectStandardError = "$log.err" }
-    return Start-Process @psi
+    $p = Start-Process @psi
+    # PowerShell 5.1 : sans un accès à Handle tout de suite, ExitCode reste vide une fois le
+    # processus terminé (et une étape réussie passait pour un échec « code () »).
+    $null = $p.Handle
+    return $p
+}
+# Une ligne dans « Détails » : ce que chaque étape a vérifié, trouvé déjà fait ou lancé.
+function Write-Note([string]$text) {
+    $script:LogTail.Add(('[{0:HH:mm:ss}] {1}' -f (Get-Date), $text))
+    while ($script:LogTail.Count -gt 300) { $script:LogTail.RemoveAt(0) }
 }
 function Invoke-HiddenWait([string]$exe, [string]$arguments) {
     $p = Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Hidden -PassThru -Wait
@@ -187,6 +196,7 @@ function Start-Probe([string]$distro, [string]$mode, [string]$user = '') {
     $out = Join-Path $env:TEMP ('vphone-probe-{0}.txt' -f [guid]::NewGuid().ToString('N'))
     $p = Start-Process -FilePath 'wsl.exe' -ArgumentList "-d $distro $u--exec bash -c `"tr -d '\r' < '$src' | bash -s $mode`"" `
         -WindowStyle Hidden -PassThru -RedirectStandardOutput $out -RedirectStandardError "$out.err"
+    $null = $p.Handle
     return [pscustomobject]@{ distro = $distro; proc = $p; out = $out; started = Get-Date }
 }
 function Test-ProbeDone($pr, [int]$timeoutSec = 90) {
@@ -531,7 +541,8 @@ $script:Prepared = $false
 
 $Steps = @(
     @{ Key = 'wsl'; Text = 'Vérification de WSL2'; Pct = 0; Run = {
-        if ((Test-PhoneReady) -or (Test-WslReady)) { return $null }
+        if (Test-PhoneReady) { Write-Note "✓ iPhone déjà construit ($($script:Plan.phoneFolder)) : WSL n'est pas nécessaire"; return $null }
+        if (Test-WslReady) { Write-Note '✓ WSL2 déjà installé'; return $null }
         $ok = Show-Ask 'Installer WSL2' ("Windows va demander les droits administrateur, puis il faudra redémarrer le PC. " +
             "L'assistant se rouvrira tout seul après le redémarrage.") 'Installer WSL2' 'Annuler'
         if (-not $ok) { throw 'installation de WSL2 annulée' }
@@ -549,14 +560,20 @@ $Steps = @(
         if (-not ($script:Plan -and $script:Plan.ubuntu)) { return $null }
         $P = Get-Paths
         [void](New-Item -ItemType Directory -Force -Path $P.wsl)
+        Write-Note "→ import de l'image Ubuntu déjà téléchargée : $($script:Plan.ubuntu)"
         # Si l'import échoue (format non pris en charge...), l'étape suivante télécharge Ubuntu.
         return Invoke-Hidden 'cmd.exe' ("/c wsl.exe --import $Distro `"$($P.wsl)`" `"$($script:Plan.ubuntu)`" --version 2 & exit 0") `
             (Join-Path $P.logs 'wsl-import.log')
     } },
     @{ Key = 'distro'; Text = "Installation d'Ubuntu (distribution dédiée)"; Pct = 0; Run = {
-        if ((Test-PhoneReady) -or ((Get-WslDistros) -contains $Distro)) { return $null }
+        if (Test-PhoneReady) { return $null }
+        if ((Get-WslDistros) -contains $Distro) {
+            $why = if (Test-Reused) { 'réutilisée (travail vphone déjà présent)' } else { 'déjà installée' }
+            Write-Note "✓ distribution $Distro $why, utilisateur $BuildUser"; return $null
+        }
         $P = Get-Paths
         [void](New-Item -ItemType Directory -Force -Path $P.wsl)
+        Write-Note "→ téléchargement et installation d'$UbuntuImage dans $($P.wsl)"
         return Invoke-Hidden 'wsl.exe' ("--install -d $UbuntuImage --name $Distro --location `"$($P.wsl)`" --no-launch --web-download") `
             (Join-Path $P.logs 'wsl-install.log')
     } },
@@ -567,7 +584,7 @@ $Steps = @(
         if (Test-Reused) {
             # Distribution existante : on n'y touche que si sudo demande un mot de passe (le build
             # ne peut pas en taper), et seulement avec l'accord de l'utilisateur.
-            if ($script:Plan.work.sudo) { return $null }
+            if ($script:Plan.work.sudo) { Write-Note "✓ sudo sans mot de passe déjà configuré pour $BuildUser : rien à changer"; return $null }
             $ok = Show-Ask 'Autoriser sudo sans mot de passe' ("La construction utilise sudo dans « $Distro ». L'assistant va ajouter la règle " +
                 "/etc/sudoers.d/vphone-installer pour l'utilisateur $BuildUser (vous pourrez la supprimer ensuite).") 'Autoriser' 'Annuler'
             if (-not $ok) { throw "sudo sans mot de passe refusé : la construction ne peut pas continuer dans $Distro" }
@@ -575,6 +592,10 @@ $Steps = @(
             return Invoke-Hidden 'wsl.exe' (Wsl-Args 'root' $rule) (Join-Path $P.logs 'prepare.log')
         }
         if ($Distro -ne 'vphone-builder') { return $null }   # distribution choisie par -Distro : on n'y touche pas
+        # Déjà configurée (utilisateur, sudo, systemd) ? Alors rien à refaire, ni redémarrage.
+        $done = Invoke-HiddenWait 'wsl.exe' (Wsl-Args 'root' "id -u $BuildUser >/dev/null 2>&1 && test -f /etc/sudoers.d/$BuildUser && grep -q 'default=$BuildUser' /etc/wsl.conf && command -v git >/dev/null && command -v python3 >/dev/null")
+        if ($done -eq 0) { Write-Note "✓ distribution $Distro déjà configurée (utilisateur $BuildUser, sudo, systemd)"; return $null }
+        Write-Note "→ configuration de $Distro : utilisateur $BuildUser, sudo sans mot de passe, systemd"
         $script:Prepared = $true
         $src = ConvertTo-WslPath (Join-Path $BackendDir 'prepare-distro.sh')
         return Invoke-Hidden 'wsl.exe' (Wsl-Args 'root' "tr -d '\r' < '$src' | bash -s $BuildUser") (Join-Path $P.logs 'prepare.log')
@@ -590,11 +611,19 @@ $Steps = @(
         $P = Get-Paths
         $src = ConvertTo-WslPath $BackendDir
         # Écriture dans un fichier temporaire puis mv : un build en cours garde son script intact.
-        $cmd = "mkdir -p ~/vphone-installer && cd '$src' && for f in *.sh; do tr -d '\r' < `$f > ~/vphone-installer/.`$f.new && mv -f ~/vphone-installer/.`$f.new ~/vphone-installer/`$f; done && chmod +x ~/vphone-installer/*.sh"
+        # Seuls les scripts qui ont changé sont recopiés ; le journal dit lesquels.
+        $cmd = "mkdir -p ~/vphone-installer && cd '$src' && for f in *.sh; do d=~/vphone-installer/`$f; tr -d '\r' < `$f > ~/vphone-installer/.`$f.new; if cmp -s ~/vphone-installer/.`$f.new `$d; then rm -f ~/vphone-installer/.`$f.new; echo same `$f; else mv -f ~/vphone-installer/.`$f.new `$d && chmod +x `$d && echo copied `$f; fi; done"
         return Invoke-Hidden 'wsl.exe' (Wsl-Args $BuildUser $cmd) (Join-Path $P.logs 'backend.log')
+    }; After = {
+        $lines = @(Get-Content -LiteralPath (Join-Path (Get-Paths).logs 'backend.log') -ErrorAction SilentlyContinue)
+        $same = @($lines | Where-Object { $_ -like 'same *' }).Count
+        $copied = @($lines | Where-Object { $_ -like 'copied *' } | ForEach-Object { $_.Substring(7) })
+        if ($copied.Count) { Write-Note "→ scripts de construction mis à jour : $($copied -join ', ')" }
+        if ($same) { Write-Note "✓ $same script(s) de construction déjà à jour" }
+        if (-not $copied.Count -and -not $same) { throw "les scripts n'ont pas été copiés dans $Distro (voir logs\backend.log.err)" }
     } },
     @{ Key = 'build'; Text = 'Construction'; Pct = 1; Run = {
-        if (Test-PhoneReady) { return $null }
+        if (Test-PhoneReady) { Write-Note "✓ iPhone déjà construit : $($script:Plan.phoneFolder)"; return $null }
         $P = Get-Paths
         [void](New-Item -ItemType Directory -Force -Path $P.vm)
         $fw = Find-Firmware $script:State.firmwareDir
@@ -605,7 +634,13 @@ $Steps = @(
         if ($fw.cloudos) { $a += " --cloudos `"$(ConvertTo-WslPath $fw.cloudos)`"" }
         # Un build déjà en cours (assistant rouvert) : on suit son journal, sans en relancer un.
         $running = Invoke-HiddenWait 'wsl.exe' (Wsl-Args $BuildUser 'pgrep -f [v]phone-build.sh >/dev/null')
-        if ($running -eq 0) { return 'attach' }
+        if ($running -eq 0) { Write-Note '✓ une construction tourne déjà : suivi de son journal'; return 'attach' }
+        $w = $script:Plan.work
+        if ($w -and $w.tools) { Write-Note '✓ outils vphone-linux déjà compilés : setup.sh sera sauté' }
+        if ($w -and $w.vm) { Write-Note "✓ iPhone « $($w.vm) » : $($w.vmSteps) étapes sur 9 déjà faites, reprise à la suivante" }
+        if ($fw.ipsw) { Write-Note "✓ firmware iOS réutilisé : $($fw.ipsw)" }
+        if ($fw.cloudos) { Write-Note "✓ firmware cloudOS réutilisé : $($fw.cloudos)" }
+        Write-Note "→ lancement de la construction dans $Distro (journal : logs\build.log)"
         # Nouveau build : on ignore la fin des journaux des essais précédents (anciens @@FAILED).
         $log = Join-Path $P.logs 'build.log'
         $script:LogPos = if (Test-Path -LiteralPath $log) { (Get-Item -LiteralPath $log).Length } else { 0L }
@@ -613,7 +648,9 @@ $Steps = @(
         return Invoke-Hidden 'wsl.exe' $a $null
     } },
     @{ Key = 'windows'; Text = 'Installation de vphone-windows'; Pct = 98; Run = {
-        if (Find-VphoneWindows) { return $null }
+        $vw = Find-VphoneWindows
+        if ($vw) { Write-Note "✓ vphone-windows déjà installé : $(Split-Path -Parent $vw)"; return $null }
+        Write-Note '→ installation de vphone-windows (dernière version sur GitHub)'
         $P = Get-Paths
         $ps = Join-Path $InstallerDir 'Install-VphoneWindows.ps1'
         return Invoke-Hidden 'powershell.exe' ("-NoProfile -ExecutionPolicy Bypass -File `"$ps`" -Log `"$(Join-Path $P.logs 'vphone-windows.log')`"") $null
@@ -624,6 +661,7 @@ $Steps = @(
         [void](New-Item -ItemType Directory -Force -Path (Split-Path $saved -Parent))
         Set-Content -LiteralPath $saved -Value $P.vmFolder -Encoding UTF8
         Remove-ItemProperty -Path $RunOnceKey -Name 'vphone-installer' -ErrorAction SilentlyContinue
+        Write-Note "✓ vphone-windows ouvrira directement $($P.vmFolder)"
         return $null
     } }
 )

@@ -23,7 +23,7 @@ $Root         = Split-Path -Parent $InstallerDir
 $BackendDir   = Join-Path $Root 'backend'
 $MainScript   = $PSCommandPath
 $AppTitle     = 'vphone Installer'
-$AppVersion   = '0.3.0'
+$AppVersion   = '0.3.1'
 
 . (Join-Path $InstallerDir 'lib\Core.ps1')
 
@@ -664,6 +664,9 @@ function Start-Steps {
         [void](Get-Plan)
     }
     Set-BuildTarget; Save-State
+    $script:LogTail.Clear()
+    Write-Note "Vérification des étapes : chacune est sautée si elle est déjà faite (✓), sinon lancée (→)."
+    Show-Notes
     try { [void](New-Item -ItemType Directory -Force -Path (Get-Paths).logs) }   # les journaux des étapes y sont redirigés
     catch { Set-Failed "Impossible de créer $((Get-Paths).logs) : $($_.Exception.Message)"; return }
     $script:StepIndex = 0; $script:Proc = $null; $script:Attached = $false
@@ -686,6 +689,10 @@ function Update-BuildView {
     $atEnd = ($ui.LogBox.VerticalOffset + $ui.LogBox.ViewportHeight) -ge ($ui.LogBox.ExtentHeight - 4)
     $ui.LogBox.Text = ($script:LogTail.ToArray() -join "`n")
     if ($atEnd) { $ui.LogBox.ScrollToEnd() }
+}
+function Show-Notes {
+    $ui.LogBox.Text = ($script:LogTail.ToArray() -join "`n")
+    $ui.LogBox.ScrollToEnd()
 }
 function Step-Machine {
     try {
@@ -714,7 +721,9 @@ function Step-Machine {
                 if (-not $script:Proc.HasExited) { return }
                 $code = $script:Proc.ExitCode
                 $script:Proc = $null
-                if ($code -ne 0) { throw "Étape « $($s.Text) » : échec (code $code). Voir le dossier des journaux." }
+                if ($null -ne $code -and $code -ne 0) { throw "Étape « $($s.Text) » : échec (code $code). Voir le dossier des journaux." }
+                if ($s.ContainsKey('After')) { & $s.After }
+                Show-Notes
                 $script:StepIndex++; continue
             }
             $ui.StepText.Text = $s.Text
@@ -722,6 +731,7 @@ function Step-Machine {
             if ($s.Key -ne 'build') { Set-Progress ([math]::Max($script:ShownPct, $s.Pct)) }
             $script:State.step = $s.Key; Save-State
             $r = & $s.Run
+            Show-Notes
             if ($r -eq 'stop') { $timer.Stop(); $win.Close(); return }
             if ($r -eq 'attach') { $script:Attached = $true; return }
             if ($r) { $script:Proc = $r; return }
