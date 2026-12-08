@@ -5,14 +5,15 @@ Install-VPhone.cmd
 └─ installer/VPhoneInstaller.ps1      Interface WPF au style macOS (PowerShell 5.1, inclus dans Windows)
    ├─ installer/lib/Core.ps1          logique sans interface : état, vérifications, étapes, lecture du journal
    ├─ installer/assets/logo.xaml      logo vectoriel (tools/Export-Logo.ps1 → PNG + ICO)
+   ├─ inventaire (« Déjà présent »)   voir « Réutilisation » plus bas
    ├─ vérifications                   RAM, CPU, virtualisation, Vulkan (sonde C# via vulkan-1.dll), disque
    ├─ wsl --install --no-distribution (élevé, une fois) + RunOnce pour reprendre après redémarrage
-   ├─ wsl --install -d Ubuntu-26.04 --name vphone-builder --location <dossier>\wsl
+   ├─ wsl --import <image locale>, sinon wsl --install -d Ubuntu-26.04 --name vphone-builder --location <dossier>\wsl
    ├─ backend/prepare-distro.sh       (root) utilisateur vphone, sudo sans mot de passe, systemd
    ├─ backend/vphone-build.sh         (vphone) le build complet, journal dans <dossier>\logs\build.log
-   │   ├─ clone vphone-linux @ tag figé (VPHONE_LINUX_REF)
+   │   ├─ clone vphone-linux @ tag figé (VPHONE_LINUX_REF), ou checkout existant gardé tel quel
    │   ├─ backend/fixes.sh            correctifs WSL
-   │   ├─ setup/setup.sh -y           dépendances + compilation (relancé une fois après réparation)
+   │   ├─ setup/setup.sh -y           dépendances + compilation, sauté si les outils sont déjà compilés
    │   ├─ copie des .ipsw déjà présents dans le cache
    │   ├─ setup/create-vm.sh          jusqu'à 3 essais, chacun reprend à la dernière étape réussie
    │   ├─ arrêt de la VM
@@ -20,6 +21,24 @@ Install-VPhone.cmd
    ├─ installer/Install-VphoneWindows.ps1  dernière release GitHub, installateur NSIS en /S
    └─ %APPDATA%\vphone-windows\vm-folder.txt  → vphone-windows démarre directement sur ce dossier
 ```
+
+## Réutilisation de l'existant
+
+Avant d'installer, l'assistant fait l'inventaire (fonction `Get-Plan` de `Core.ps1`) et réutilise ce
+qu'il trouve ; le reste est fait depuis zéro.
+
+| Élément | Où il est cherché | Effet |
+|---|---|---|
+| Dossier téléphone | `%APPDATA%\vphone-windows\vm-folder.txt`, `<dossier>\vm\*` (Disk.img, nvram.bin, ecid, config.plist, SEPStorage) | aucune construction |
+| Travail dans WSL | `backend/probe.sh detect` lancé dans chaque distribution, en parallèle | la meilleure est reprise : iPhone fini > commencé (`.create-state`) > outils compilés > sources |
+| Outils vphone-linux | QEMU, vphone-cli Release, `apfs.ko` dont le vermagic = `uname -r` | `setup.sh` sauté, checkout gardé |
+| Ubuntu | distributions WSL, puis `ubuntu*26.04*.tar*` / `.wsl` sur le disque | `wsl --import` au lieu du téléchargement |
+| Firmwares | dossier choisi, puis recherche bornée (12 s, profondeur 4, dossiers aux noms parlants d'abord) | copiés dans le cache au lieu d'être téléchargés |
+| vphone-windows | dossier par défaut, clé de désinstallation, raccourci du menu Démarrer | pas réinstallé |
+
+Dans une distribution qui appartient à l'utilisateur, l'assistant ne change rien sans demander :
+si `sudo` y demande un mot de passe, il propose d'ajouter `/etc/sudoers.d/vphone-installer`.
+Si un `setup.sh` ou un `create-vm.sh` lancé à la main tourne déjà, le build attend qu'il finisse.
 
 ## Pourquoi une distribution dédiée
 
@@ -83,7 +102,7 @@ request à vphone-linux, puis retirés d'ici une fois fusionnés.
 
 ## Développement
 
-- `VPhoneInstaller.ps1 -SelfTest` : affiche les vérifications dans la console.
+- `VPhoneInstaller.ps1 -SelfTest` : affiche l'inventaire et les vérifications dans la console.
 - `VPhoneInstaller.ps1 -Screenshot docs\screenshots` : génère les captures du README avec des données
   de démonstration (rien n'est installé).
 - `tools\Export-Logo.ps1` : régénère `logo-256.png`, `logo-512.png` et `vphone-installer.ico`.

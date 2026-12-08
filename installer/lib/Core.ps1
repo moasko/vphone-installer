@@ -55,24 +55,251 @@ function Test-WslReady {
     } catch { return $false }
 }
 function Find-VphoneWindows {
-    $cands = @(
-        (Join-Path $env:LOCALAPPDATA 'Programs\vphone-windows\vphone.cmd'),
-        (Join-Path $env:LOCALAPPDATA 'Programs\vphone-windows\app\vphone.cmd')
-    )
-    foreach ($c in $cands) { if (Test-Path -LiteralPath $c) { return $c } }
+    # 1) emplacement par défaut de l'installeur, 2) désinstallation (Programmes et fonctionnalités),
+    # 3) raccourci du menu Démarrer. Renvoie le chemin de vphone.cmd ou $null.
+    $dirs = New-Object System.Collections.Generic.List[string]
+    $dirs.Add((Join-Path $env:LOCALAPPDATA 'Programs\vphone-windows'))
+    foreach ($k in 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                   'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                   'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*') {
+        foreach ($e in @(Get-ItemProperty -Path $k -ErrorAction SilentlyContinue)) {
+            if (-not ($e.PSObject.Properties['DisplayName'] -and $e.DisplayName -like 'vphone-windows*')) { continue }
+            if ($e.PSObject.Properties['InstallLocation'] -and $e.InstallLocation) { $dirs.Add($e.InstallLocation.Trim('"')) }
+            if ($e.PSObject.Properties['UninstallString'] -and $e.UninstallString -match '^"?([A-Za-z]:\\[^"]+?)\\[^\\"]+\.exe') { $dirs.Add($Matches[1]) }
+        }
+    }
+    foreach ($d in $dirs) {
+        foreach ($c in (Join-Path $d 'vphone.cmd'), (Join-Path $d 'app\vphone.cmd')) {
+            if (Test-Path -LiteralPath $c) { return $c }
+        }
+    }
+    $menu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+    try {
+        $sh = New-Object -ComObject WScript.Shell
+        foreach ($l in @(Get-ChildItem -LiteralPath $menu -Recurse -Filter '*vphone*.lnk' -ErrorAction SilentlyContinue)) {
+            $lnk = $sh.CreateShortcut($l.FullName)
+            foreach ($t in @($lnk.TargetPath, $lnk.Arguments)) {
+                if ($t -match '([A-Za-z]:\\[^"]*?)\\(app\\)?vphone\.(cmd|ps1)') {
+                    foreach ($c in (Join-Path $Matches[1] 'vphone.cmd'), (Join-Path $Matches[1] 'app\vphone.cmd')) {
+                        if (Test-Path -LiteralPath $c) { return $c }
+                    }
+                }
+            }
+        }
+    } catch { }
     return $null
 }
-function Find-Firmware([string]$dir) {
-    $r = @{ ipsw = ''; cloudos = '' }
-    if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { return $r }
-    $files = Get-ChildItem -LiteralPath $dir -Recurse -Depth 3 -Filter *.ipsw -File -ErrorAction SilentlyContinue
-    $i = $files | Where-Object { $_.Name -like 'iPhone17,3_27.0.1_24A446_Restore.ipsw' } | Select-Object -First 1
-    $c = $files | Where-Object { $_.Name -like 'cloudOS*.ipsw' -and $_.Length -gt 1GB -and $_.Length -lt 2GB } |
-         Select-Object -First 1
-    if ($i) { $r.ipsw = $i.FullName }
-    if ($c) { $r.cloudos = $c.FullName }
+
+# Dossier téléphone complet (ce que vphone-windows ouvre).
+$PhoneFiles = 'Disk.img', 'nvram.bin', 'ecid', 'config.plist', 'SEPStorage'
+function Test-PhoneFolder([string]$dir) {
+    if (-not $dir -or -not (Test-Path -LiteralPath $dir -PathType Container)) { return $false }
+    foreach ($f in $PhoneFiles) {
+        $p = Join-Path $dir $f
+        if (-not (Test-Path -LiteralPath $p)) { return $false }
+        $it = Get-Item -LiteralPath $p
+        if (-not $it.PSIsContainer -and $it.Length -le 0) { return $false }
+    }
+    return $true
+}
+function Find-PhoneFolder([string]$installDir) {
+    $cands = New-Object System.Collections.Generic.List[string]
+    $saved = Join-Path $env:APPDATA 'vphone-windows\vm-folder.txt'
+    if (Test-Path -LiteralPath $saved) {
+        $t = Get-Content -LiteralPath $saved -Raw -ErrorAction SilentlyContinue
+        if ($t) { $cands.Add($t.Trim()) }
+    }
+    if ($installDir) {
+        $vm = Join-Path $installDir 'vm'
+        if (Test-Path -LiteralPath $vm) {
+            foreach ($d in @(Get-ChildItem -LiteralPath $vm -Directory -ErrorAction SilentlyContinue)) { $cands.Add($d.FullName) }
+        }
+    }
+    foreach ($c in $cands) { if (Test-PhoneFolder $c) { return $c } }
+    return $null
+}
+
+# Fichiers déjà téléchargés : firmware iOS, cloudOS, image Ubuntu. Parcours en largeur, borné en
+# profondeur et en temps, des dossiers où ils sont d'habitude, puis des racines des disques.
+$IpswName = 'iPhone17,3_27.0.1_24A446_Restore.ipsw'
+function Find-LocalFiles([string[]]$first, [int]$seconds = 12) {
+    $r = @{ ipsw = ''; cloudos = ''; ubuntu = '' }
+    $skip = '^(Windows|Program Files.*|ProgramData|\$Recycle\.Bin|System Volume Information|AppData|node_modules|\.git|Recovery|PerfLogs|MSOCache)$'
+    # Dossiers aux noms parlants (et tout ce qu'ils contiennent) : parcourus avant le reste.
+    $hotName = '(?i)vphone|vpphone|ipsw|firmware|download|t[eé]l[eé]charg|iphone|cloudos|ubuntu|wsl|^os$'
+    $roots = New-Object System.Collections.Generic.List[string]
+    foreach ($d in $first) { if ($d -and (Test-Path -LiteralPath $d)) { $roots.Add($d) } }
+    foreach ($n in 'Downloads', 'Desktop', 'Documents') { $roots.Add((Join-Path $env:USERPROFILE $n)) }
+    $nRoots = $roots.Count
+    foreach ($dr in [IO.DriveInfo]::GetDrives()) { if ($dr.DriveType -eq 'Fixed' -and $dr.IsReady) { $roots.Add($dr.RootDirectory.FullName) } }
+    $hot = New-Object 'System.Collections.Generic.Queue[object]'
+    $q = New-Object 'System.Collections.Generic.Queue[object]'
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    for ($k = 0; $k -lt $roots.Count; $k++) {
+        if ($seen.Add($roots[$k])) { if ($k -lt $nRoots) { $hot.Enqueue(@($roots[$k], 0, $true)) } else { $q.Enqueue(@($roots[$k], 0, $false)) } }
+    }
+    $until = (Get-Date).AddSeconds($seconds)
+    while (($hot.Count + $q.Count) -gt 0 -and (Get-Date) -lt $until -and -not ($r.ipsw -and $r.cloudos -and $r.ubuntu)) {
+        $item = if ($hot.Count) { $hot.Dequeue() } else { $q.Dequeue() }
+        $dir = $item[0]; $depth = $item[1]; $isHot = $item[2]
+        try { $di = New-Object IO.DirectoryInfo $dir; $files = $di.GetFiles() } catch { continue }
+        foreach ($f in $files) {
+            $n = $f.Name
+            if (-not $r.ipsw -and $n -eq $IpswName -and $f.Length -gt 11GB) { $r.ipsw = $f.FullName }
+            elseif (-not $r.cloudos -and $n -like 'cloudOS*.ipsw' -and $f.Length -gt 1GB -and $f.Length -lt 2GB) { $r.cloudos = $f.FullName }
+            elseif (-not $r.ubuntu -and ($n -like 'ubuntu*26.04*.tar*' -or $n -like 'ubuntu*26.04*.wsl') -and $f.Length -gt 100MB) { $r.ubuntu = $f.FullName }
+        }
+        if ($depth -ge 4) { continue }
+        try { $subs = $di.GetDirectories() } catch { continue }
+        foreach ($s in $subs) {
+            if ($s.Name -match $skip -or ($s.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+            if (-not $seen.Add($s.FullName)) { continue }
+            if ($isHot -or $s.Name -match $hotName) { $hot.Enqueue(@($s.FullName, $depth + 1, $true)) }
+            else { $q.Enqueue(@($s.FullName, $depth + 1, $false)) }
+        }
+    }
     return $r
 }
+function Find-Firmware([string]$dir) {
+    # D'abord le dossier choisi par l'utilisateur, sinon ce qui a été trouvé sur le PC.
+    $r = @{ ipsw = ''; cloudos = '' }
+    if ($dir -and (Test-Path -LiteralPath $dir)) {
+        $files = Get-ChildItem -LiteralPath $dir -Recurse -Depth 3 -Filter *.ipsw -File -ErrorAction SilentlyContinue
+        $i = $files | Where-Object { $_.Name -eq $IpswName } | Select-Object -First 1
+        $c = $files | Where-Object { $_.Name -like 'cloudOS*.ipsw' -and $_.Length -gt 1GB -and $_.Length -lt 2GB } | Select-Object -First 1
+        if ($i) { $r.ipsw = $i.FullName }
+        if ($c) { $r.cloudos = $c.FullName }
+    }
+    if ($script:Plan) {
+        if (-not $r.ipsw -and $script:Plan.ipsw) { $r.ipsw = $script:Plan.ipsw }
+        if (-not $r.cloudos -and $script:Plan.cloudos) { $r.cloudos = $script:Plan.cloudos }
+    }
+    return $r
+}
+
+# ------------------------------------------------------- travail existant dans WSL ---
+# probe.sh (backend) est lu dans chaque distribution : outils déjà compilés, iPhone en cours de
+# construction, firmwares en cache, sudo sans mot de passe, construction en cours.
+# Démarrer une distribution prend 10 à 15 s : les sondes sont lancées en parallèle, sans attendre.
+function Start-Probe([string]$distro, [string]$mode, [string]$user = '') {
+    $src = ConvertTo-WslPath (Join-Path $BackendDir 'probe.sh')
+    $u = if ($user) { "-u $user " } else { '' }
+    $out = Join-Path $env:TEMP ('vphone-probe-{0}.txt' -f [guid]::NewGuid().ToString('N'))
+    $p = Start-Process -FilePath 'wsl.exe' -ArgumentList "-d $distro $u--exec bash -c `"tr -d '\r' < '$src' | bash -s $mode`"" `
+        -WindowStyle Hidden -PassThru -RedirectStandardOutput $out -RedirectStandardError "$out.err"
+    return [pscustomobject]@{ distro = $distro; proc = $p; out = $out; started = Get-Date }
+}
+function Test-ProbeDone($pr, [int]$timeoutSec = 90) {
+    if ($pr.proc.HasExited) { return $true }
+    if (((Get-Date) - $pr.started).TotalSeconds -gt $timeoutSec) { try { $pr.proc.Kill() } catch { }; return $true }
+    return $false
+}
+function Read-Probe($pr) {
+    $out = $pr.out
+    $info = @{ vms = @(); cache = @(); tail = @() }
+    if (Test-Path -LiteralPath $out) {
+        foreach ($l in [IO.File]::ReadAllLines($out)) {
+            if ($l -notmatch '^([a-z]+)=(.*)$') { continue }
+            switch ($Matches[1]) {
+                'vm'    { $info.vms += $Matches[2] }
+                'cache' { $info.cache += $Matches[2] }
+                'tail'  { $info.tail += $Matches[2] }
+                default { $info[$Matches[1]] = $Matches[2] }
+            }
+        }
+    }
+    Remove-Item -LiteralPath $out, "$out.err" -ErrorAction SilentlyContinue
+    return $info
+}
+function Invoke-Probe([string]$distro, [string]$mode, [string]$user = '') {
+    $pr = Start-Probe $distro $mode $user
+    while (-not (Test-ProbeDone $pr)) { Start-Sleep -Milliseconds 200 }
+    return Read-Probe $pr
+}
+function Select-WslWork($probes) {
+    # La meilleure distribution à reprendre, ou $null. iPhone fini > iPhone commencé > outils
+    # compilés > sources seules ; à égalité, vphone-builder.
+    $best = $null
+    foreach ($pr in $probes) {
+        $d = $pr.distro
+        $i = Read-Probe $pr
+        if (-not $i.ContainsKey('user')) { continue }
+        $vm = $null; $vmSteps = 0
+        foreach ($v in $i.vms) {
+            $name, $st = $v.Split(':', 2)
+            $n = @($st.Split(',') | Where-Object { $_ }).Count
+            if (-not $vm -or $n -gt $vmSteps) { $vm = $name; $vmSteps = $n }
+        }
+        $tools = $i.ContainsKey('qemu') -and $i.ContainsKey('cli')
+        $score = 0
+        if ($i.ContainsKey('repo')) { $score = 1 }
+        if ($tools) { $score = 2 }
+        if ($vm) { $score = 3 + $vmSteps }
+        if ($score -eq 0) { continue }
+        $w = [pscustomobject]@{
+            distro = $d; user = $i.user; score = $score; tools = $tools; vm = $vm; vmSteps = $vmSteps
+            vmDone = ($vmSteps -ge 9); sudo = $i.ContainsKey('sudo'); busy = ($i.busy -eq '1'); ours = ($i.ours -eq '1')
+        }
+        if (-not $best -or $w.score -gt $best.score -or ($w.score -eq $best.score -and $d -eq 'vphone-builder')) { $best = $w }
+    }
+    return $best
+}
+
+# ------------------------------------------------------------ plan : quoi réutiliser ---
+# Calculé une fois (la sonde WSL prend quelques secondes par distribution), recalculé par
+# « Vérifier à nouveau » et au lancement de l'installation.
+$script:Plan = $null
+$script:PlanProbes = $null
+function Start-Plan {
+    # Lance les sondes WSL ; Complete-Plan les lit. Test-PlanReady dit si elles ont fini.
+    $script:PlanProbes = @()
+    if (Test-WslReady) {
+        foreach ($d in Get-WslDistros) { if ($d -notlike 'docker-desktop*') { $script:PlanProbes += Start-Probe $d 'detect' } }
+    }
+}
+function Test-PlanReady {
+    foreach ($pr in @($script:PlanProbes)) { if (-not (Test-ProbeDone $pr)) { return $false } }
+    return $true
+}
+function Complete-Plan {
+    $dir = $script:State.installDir
+    $parent = if ($dir) { Split-Path -Parent $dir } else { '' }
+    $files = Find-LocalFiles @($script:State.firmwareDir, $dir, $parent)
+    while (-not (Test-PlanReady)) { Start-Sleep -Milliseconds 200 }
+    $work = Select-WslWork @($script:PlanProbes)
+    $script:PlanProbes = $null
+    $script:Plan = [pscustomobject]@{
+        vphoneWindows = Find-VphoneWindows
+        phoneFolder   = Find-PhoneFolder $dir
+        ipsw = $files.ipsw; cloudos = $files.cloudos; ubuntu = $files.ubuntu
+        work = $work
+    }
+    return $script:Plan
+}
+function Get-Plan([bool]$refresh = $false) {
+    if ($script:Plan -and -not $refresh) { return $script:Plan }
+    if ($null -eq $script:PlanProbes) { Start-Plan }
+    return Complete-Plan
+}
+function Set-StateValue([string]$k, $v) {
+    if ($script:State.PSObject.Properties[$k]) { $script:State.$k = $v }
+    else { $script:State | Add-Member -NotePropertyName $k -NotePropertyValue $v }
+}
+function Get-StateValue([string]$k, $default = '') {
+    if ($script:State.PSObject.Properties[$k] -and $script:State.$k) { return $script:State.$k }
+    return $default
+}
+# Distribution, utilisateur et nom d'iPhone retenus ; gardés dans l'état pour une reprise.
+function Set-BuildTarget {
+    $w = if ($script:Plan) { $script:Plan.work } else { $null }
+    if ($w) { $script:Distro = $w.distro; $script:BuildUser = $w.user; $vm = $w.vm }
+    elseif (Get-StateValue 'distro') {
+        $script:Distro = Get-StateValue 'distro'; $script:BuildUser = Get-StateValue 'buildUser' $BuildUser; $vm = Get-StateValue 'vmName'
+    } else { $vm = '' }
+    if (-not $vm) { $vm = 'ios27' }
+    Set-StateValue 'distro' $script:Distro; Set-StateValue 'buildUser' $script:BuildUser; Set-StateValue 'vmName' $vm
+}
+function Test-PhoneReady { return [bool]($script:Plan -and $script:Plan.phoneFolder) }   # iPhone déjà prêt sur Windows
 
 # ------------------------------------------------------------------ sonde Vulkan (C#) ---
 # vphone-windows affiche l'iPhone via Vulkan et exige VK_EXT_external_memory_host.
@@ -163,8 +390,10 @@ function Get-Checks([string]$installDir) {
     if ($g.ok) { Add-Check 'Carte graphique' 'ok' $g.detail }
     else { Add-Check 'Carte graphique' 'warn' "$($g.detail). La construction marchera, mais l'écran de l'iPhone risque de rester noir." }
 
-    $haveDistro = (Get-WslDistros) -contains $Distro
-    $need = if ($haveDistro) { 40 } else { 100 }
+    $plan = Get-Plan
+    $w = $plan.work
+    $need = if ($plan.phoneFolder) { 5 } elseif ($w -and $w.vm) { 30 } elseif ($w -and $w.tools) { 60 }
+            elseif ((Get-WslDistros) -contains $Distro) { 80 } else { 100 }
     if (-not $installDir) { Add-Check 'Espace disque' 'fail' "choisissez un dossier d'installation" }
     else {
         $free = Get-FreeGB $installDir
@@ -176,10 +405,41 @@ function Get-Checks([string]$installDir) {
     if (Test-WslReady) { Add-Check 'WSL2' 'ok' 'installé' }
     else { Add-Check 'WSL2' 'warn' "sera installé (droits administrateur demandés une fois, puis redémarrage)" }
 
-    $fw = Find-Firmware $script:State.firmwareDir
-    if ($fw.ipsw) { Add-Check 'Firmware iOS' 'ok' "réutilisé : $(Split-Path -Leaf $fw.ipsw)" }
-    else { Add-Check 'Firmware iOS' 'ok' "sera téléchargé chez Apple (environ 13,5 Go)" }
     return $checks
+}
+# Ce qui est déjà sur le PC. Level : reuse (sera réutilisé) ou todo (sera fait depuis zéro).
+function Get-Reuse {
+    $plan = Get-Plan
+    $w = $plan.work
+    $list = New-Object System.Collections.ArrayList
+    function Add-R($n, $l, $d) { [void]$list.Add([pscustomobject]@{ Name = $n; Level = $l; Detail = $d }) }
+
+    if ($plan.phoneFolder) { Add-R 'iPhone virtuel' 'reuse' "déjà construit : $($plan.phoneFolder)" }
+    elseif ($w -and $w.vm) {
+        $t = if ($w.vmDone) { 'terminé, il ne reste qu''à le copier' } else { "commencé ($($w.vmSteps) étapes sur 9), la construction reprendra là" }
+        Add-R 'iPhone virtuel' 'reuse' "« $($w.vm) » dans $($w.distro) : $t"
+    } else { Add-R 'iPhone virtuel' 'todo' 'sera construit (plusieurs heures)' }
+
+    if (-not $plan.phoneFolder) {
+        if ($w -and $w.tools) { Add-R 'Outils de build' 'reuse' "déjà compilés dans $($w.distro) (utilisateur $($w.user)) : 1 à 2 h gagnées" }
+        elseif ($w) { Add-R 'Outils de build' 'todo' "sources présentes dans $($w.distro), compilation à terminer" }
+        else { Add-R 'Outils de build' 'todo' 'seront compilés (1 à 2 h, une seule fois)' }
+
+        if ($w) { Add-R 'Ubuntu (WSL)' 'reuse' "distribution existante : $($w.distro)" }
+        elseif ((Get-WslDistros) -contains $Distro) { Add-R 'Ubuntu (WSL)' 'reuse' "distribution existante : $Distro" }
+        elseif ($plan.ubuntu) { Add-R 'Ubuntu (WSL)' 'reuse' "image déjà téléchargée : $($plan.ubuntu)" }
+        else { Add-R 'Ubuntu (WSL)' 'todo' 'sera téléchargé (environ 1 Go)' }
+
+        if ($w -and $w.vmSteps -ge 3) { Add-R 'Firmware iOS' 'reuse' 'déjà préparé dans WSL' }
+        else {
+            $fw = Find-Firmware $script:State.firmwareDir
+            if ($fw.ipsw) { Add-R 'Firmware iOS' 'reuse' $fw.ipsw } else { Add-R 'Firmware iOS' 'todo' 'sera téléchargé chez Apple (13,5 Go)' }
+            if ($fw.cloudos) { Add-R 'Firmware cloudOS' 'reuse' $fw.cloudos } else { Add-R 'Firmware cloudOS' 'todo' 'sera téléchargé chez Apple (1,5 Go)' }
+        }
+    }
+    if ($plan.vphoneWindows) { Add-R 'vphone-windows' 'reuse' "déjà installé : $(Split-Path -Parent $plan.vphoneWindows)" }
+    else { Add-R 'vphone-windows' 'todo' 'sera installé (dernière version sur GitHub)' }
+    return $list
 }
 function Get-BestInstallDir {
     # Le lecteur fixe avec le plus d'espace libre.
@@ -195,6 +455,7 @@ $Milestones = @(
     @{ re = '^@@STAGE sources';                    pct = 1;  text = 'Téléchargement de vphone-linux' },
     @{ re = '^@@STAGE fixes';                      pct = 2;  text = 'Application des correctifs WSL' },
     @{ re = '^@@STAGE setup';                      pct = 3;  text = 'Construction des outils (1 à 2 h, une seule fois)' },
+    @{ re = 'waiting for the setup.sh';            pct = 3;  text = 'Une construction des outils tourne déjà : attente de sa fin' },
     @{ re = 'Installing system packages';          pct = 4;  text = 'Installation des paquets Ubuntu' },
     @{ re = 'Installing rustup';                   pct = 7;  text = 'Installation de Rust' },
     @{ re = 'Installing rcodesign';                pct = 8;  text = 'Installation de rcodesign' },
@@ -204,8 +465,10 @@ $Milestones = @(
     @{ re = 'Building linux-apfs-rw';              pct = 20; text = 'Compilation du module APFS' },
     @{ re = 'building the WSL kernel once';        pct = 21; text = 'Compilation du noyau WSL (10 à 40 min)' },
     @{ re = 'release bundle';                      pct = 27; text = 'Récupération des ROMs de démarrage' },
+    @{ re = 'tools already built: setup.sh skipped'; pct = 27; text = 'Outils déjà compilés : réutilisés' },
     @{ re = '^@@STAGE firmware';                   pct = 28; text = 'Préparation du firmware Apple' },
     @{ re = '^@@STAGE create';                     pct = 30; text = "Construction de l'iPhone" },
+    @{ re = 'waiting for the create-vm.sh';        pct = 30; text = "Une construction de l'iPhone tourne déjà : attente de sa fin" },
     @{ re = '(▶|•) firmware';                      pct = 31; text = "Téléchargement d'iOS chez Apple (13,5 Go)" },
     @{ re = '(▶|•) gpu-driver';                    pct = 40; text = 'Extraction du pilote graphique (20 à 40 min)' },
     @{ re = '(▶|•) prepare';                       pct = 47; text = 'Préparation du firmware' },
@@ -258,16 +521,17 @@ function Read-BuildLog([string]$path) {
 # reprise (après redémarrage, fermeture...) les reprend depuis la première.
 function Get-Paths {
     $dir = $script:State.installDir
-    return @{
-        dir = $dir; logs = (Join-Path $dir 'logs'); vm = (Join-Path $dir 'vm'); wsl = (Join-Path $dir 'wsl')
-        vmFolder = (Join-Path (Join-Path $dir 'vm') 'ios27')
-    }
+    $logs = Join-Path $dir 'logs'
+    $vmFolder = if (Test-PhoneReady) { $script:Plan.phoneFolder } else { Join-Path (Join-Path $dir 'vm') (Get-StateValue 'vmName' 'ios27') }
+    return @{ dir = $dir; logs = $logs; vm = (Join-Path $dir 'vm'); wsl = (Join-Path $dir 'wsl'); vmFolder = $vmFolder }
 }
 function Wsl-Args([string]$user, [string]$cmd) { return "-d $Distro -u $user --exec bash -c `"$cmd`"" }
+function Test-Reused { return [bool]($script:Plan -and $script:Plan.work -and $script:Plan.work.distro -eq $Distro) }
+$script:Prepared = $false
 
 $Steps = @(
     @{ Key = 'wsl'; Text = 'Vérification de WSL2'; Pct = 0; Run = {
-        if (Test-WslReady) { return $null }
+        if ((Test-PhoneReady) -or (Test-WslReady)) { return $null }
         $ok = Show-Ask 'Installer WSL2' ("Windows va demander les droits administrateur, puis il faudra redémarrer le PC. " +
             "L'assistant se rouvrira tout seul après le redémarrage.") 'Installer WSL2' 'Annuler'
         if (-not $ok) { throw 'installation de WSL2 annulée' }
@@ -280,36 +544,63 @@ $Steps = @(
         if (Show-Ask 'WSL2 est installé' "Redémarrez le PC pour continuer : l'assistant reprendra tout seul." 'Redémarrer' 'Plus tard') { Restart-Computer }
         return 'stop'
     } },
-    @{ Key = 'distro'; Text = "Installation d'Ubuntu (distribution dédiée)"; Pct = 0; Run = {
-        if ((Get-WslDistros) -contains $Distro) { return $null }
+    @{ Key = 'import'; Text = "Import de l'image Ubuntu déjà téléchargée"; Pct = 0; Run = {
+        if ((Test-PhoneReady) -or (Test-Reused) -or ((Get-WslDistros) -contains $Distro)) { return $null }
+        if (-not ($script:Plan -and $script:Plan.ubuntu)) { return $null }
         $P = Get-Paths
-        [void](New-Item -ItemType Directory -Force -Path $P.wsl, $P.logs)
+        [void](New-Item -ItemType Directory -Force -Path $P.wsl)
+        # Si l'import échoue (format non pris en charge...), l'étape suivante télécharge Ubuntu.
+        return Invoke-Hidden 'cmd.exe' ("/c wsl.exe --import $Distro `"$($P.wsl)`" `"$($script:Plan.ubuntu)`" --version 2 & exit 0") `
+            (Join-Path $P.logs 'wsl-import.log')
+    } },
+    @{ Key = 'distro'; Text = "Installation d'Ubuntu (distribution dédiée)"; Pct = 0; Run = {
+        if ((Test-PhoneReady) -or ((Get-WslDistros) -contains $Distro)) { return $null }
+        $P = Get-Paths
+        [void](New-Item -ItemType Directory -Force -Path $P.wsl)
         return Invoke-Hidden 'wsl.exe' ("--install -d $UbuntuImage --name $Distro --location `"$($P.wsl)`" --no-launch --web-download") `
             (Join-Path $P.logs 'wsl-install.log')
     } },
     @{ Key = 'prepare'; Text = 'Configuration de la distribution'; Pct = 1; Run = {
+        if (Test-PhoneReady) { return $null }
         if (-not ((Get-WslDistros) -contains $Distro)) { throw "la distribution $Distro n'a pas été créée (voir logs\wsl-install.log)" }
-        if ($Distro -ne 'vphone-builder') { return $null }   # distribution de l'utilisateur : on n'y touche pas
         $P = Get-Paths
+        if (Test-Reused) {
+            # Distribution existante : on n'y touche que si sudo demande un mot de passe (le build
+            # ne peut pas en taper), et seulement avec l'accord de l'utilisateur.
+            if ($script:Plan.work.sudo) { return $null }
+            $ok = Show-Ask 'Autoriser sudo sans mot de passe' ("La construction utilise sudo dans « $Distro ». L'assistant va ajouter la règle " +
+                "/etc/sudoers.d/vphone-installer pour l'utilisateur $BuildUser (vous pourrez la supprimer ensuite).") 'Autoriser' 'Annuler'
+            if (-not $ok) { throw "sudo sans mot de passe refusé : la construction ne peut pas continuer dans $Distro" }
+            $rule = "echo '$BuildUser ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/vphone-installer && chmod 440 /etc/sudoers.d/vphone-installer"
+            return Invoke-Hidden 'wsl.exe' (Wsl-Args 'root' $rule) (Join-Path $P.logs 'prepare.log')
+        }
+        if ($Distro -ne 'vphone-builder') { return $null }   # distribution choisie par -Distro : on n'y touche pas
+        $script:Prepared = $true
         $src = ConvertTo-WslPath (Join-Path $BackendDir 'prepare-distro.sh')
         return Invoke-Hidden 'wsl.exe' (Wsl-Args 'root' "tr -d '\r' < '$src' | bash -s $BuildUser") (Join-Path $P.logs 'prepare.log')
     } },
     @{ Key = 'restart'; Text = 'Redémarrage de la distribution'; Pct = 1; Run = {
-        if ($Distro -eq 'vphone-builder') { [void](Invoke-HiddenWait 'wsl.exe' "--terminate $Distro") }
+        # Seulement juste après la configuration (systemd, utilisateur par défaut) : jamais quand un
+        # build tourne peut-être déjà dans la distribution.
+        if ($script:Prepared) { [void](Invoke-HiddenWait 'wsl.exe' "--terminate $Distro"); $script:Prepared = $false }
         return $null
     } },
     @{ Key = 'backend'; Text = 'Copie des scripts de construction'; Pct = 1; Run = {
+        if (Test-PhoneReady) { return $null }
         $P = Get-Paths
         $src = ConvertTo-WslPath $BackendDir
-        $cmd = "mkdir -p ~/vphone-installer && cd '$src' && for f in *.sh; do tr -d '\r' < `$f > ~/vphone-installer/`$f; done && chmod +x ~/vphone-installer/*.sh"
+        # Écriture dans un fichier temporaire puis mv : un build en cours garde son script intact.
+        $cmd = "mkdir -p ~/vphone-installer && cd '$src' && for f in *.sh; do tr -d '\r' < `$f > ~/vphone-installer/.`$f.new && mv -f ~/vphone-installer/.`$f.new ~/vphone-installer/`$f; done && chmod +x ~/vphone-installer/*.sh"
         return Invoke-Hidden 'wsl.exe' (Wsl-Args $BuildUser $cmd) (Join-Path $P.logs 'backend.log')
     } },
     @{ Key = 'build'; Text = 'Construction'; Pct = 1; Run = {
+        if (Test-PhoneReady) { return $null }
         $P = Get-Paths
-        [void](New-Item -ItemType Directory -Force -Path $P.vm, $P.logs)
+        [void](New-Item -ItemType Directory -Force -Path $P.vm)
         $fw = Find-Firmware $script:State.firmwareDir
-        $a = "-d $Distro -u $BuildUser --exec bash /home/$BuildUser/vphone-installer/vphone-build.sh"
-        $a += " --out `"$(ConvertTo-WslPath $P.vm)`" --status-dir `"$(ConvertTo-WslPath $P.logs)`""
+        $home_ = if ($BuildUser -eq 'root') { '/root' } else { "/home/$BuildUser" }
+        $a = "-d $Distro -u $BuildUser --exec bash $home_/vphone-installer/vphone-build.sh"
+        $a += " --out `"$(ConvertTo-WslPath $P.vm)`" --status-dir `"$(ConvertTo-WslPath $P.logs)`" --name $(Get-StateValue 'vmName' 'ios27')"
         if ($fw.ipsw)    { $a += " --ipsw `"$(ConvertTo-WslPath $fw.ipsw)`"" }
         if ($fw.cloudos) { $a += " --cloudos `"$(ConvertTo-WslPath $fw.cloudos)`"" }
         # Un build déjà en cours (assistant rouvert) : on suit son journal, sans en relancer un.

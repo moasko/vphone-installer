@@ -23,13 +23,18 @@ $Root         = Split-Path -Parent $InstallerDir
 $BackendDir   = Join-Path $Root 'backend'
 $MainScript   = $PSCommandPath
 $AppTitle     = 'vphone Installer'
-$AppVersion   = '0.2.1'
+$AppVersion   = '0.3.0'
 
 . (Join-Path $InstallerDir 'lib\Core.ps1')
 
 if ($SelfTest) {
     $dir = if ($script:State.installDir) { $script:State.installDir } else { Get-BestInstallDir }
     "Dossier : $dir"
+    $script:State.installDir = $dir
+    $t = Measure-Command { [void](Get-Plan) }
+    "Inventaire ({0:n1} s) :" -f $t.TotalSeconds
+    Get-Reuse | Format-Table -AutoSize | Out-String -Width 200
+    if ($script:Plan.work) { "Reprise WSL : " + ($script:Plan.work | Out-String).Trim() }
     Get-Checks $dir | Format-Table -AutoSize | Out-String -Width 200
     "WSL : $(ConvertTo-WslPath $dir)"
     return
@@ -278,6 +283,14 @@ $MainXaml = @'
             </Border>
 
             <DockPanel Margin="2,22,2,7">
+              <TextBlock Text="Déjà présent sur ce PC" FontSize="13" FontWeight="SemiBold"/>
+              <TextBlock x:Name="ReuseSummary" FontSize="12" Foreground="#98989D" HorizontalAlignment="Right"/>
+            </DockPanel>
+            <Border CornerRadius="10" Background="#2C2C2E" BorderBrush="#14FFFFFF" BorderThickness="1">
+              <StackPanel x:Name="ReuseList"/>
+            </Border>
+
+            <DockPanel Margin="2,22,2,7">
               <TextBlock Text="Compatibilité de ce PC" FontSize="13" FontWeight="SemiBold"/>
               <TextBlock x:Name="CheckSummary" FontSize="12" Foreground="#98989D" HorizontalAlignment="Right"/>
             </DockPanel>
@@ -380,6 +393,7 @@ $win = ConvertFrom-Xaml (Add-Theme $MainXaml)
 $ui = @{}
 foreach ($n in 'Shell','Sidebar','LogoImg','HeroLogo','DoneLogo','StepList','VersionText','TitleBar','ToolbarTitle','ToolbarSub',
                'BtnMin','BtnX','PageWelcome','TbDir','BtnDir','TbFw','BtnFw','CheckSummary','CheckList','BtnRecheck','BtnInstall',
+               'ReuseSummary','ReuseList',
                'PageProgress','Spinner','SpinRot','ErrIcon','StepText','ElapsedText','PctText','Track','Fill','Shimmer','ShimmerX',
                'LiveText','BtnLogs','LogBox','PageDone','DoneText','DonePath','BtnFolder','BtnClose','BtnRetry','BtnLaunch') {
     $ui[$n] = $win.FindName($n)
@@ -480,7 +494,7 @@ function Set-Phase([string]$key, [string]$state = 'active') {
 function Get-PhaseFor([string]$stepKey, [int]$pct) {
     switch ($stepKey) {
         'wsl' { return 'wsl' }
-        { $_ -in 'distro', 'prepare', 'restart', 'backend' } { return 'ubuntu' }
+        { $_ -in 'import', 'distro', 'prepare', 'restart', 'backend' } { return 'ubuntu' }
         'build' {
             if ($pct -lt 28) { return 'tools' }
             if ($pct -lt 57) { return 'ios' }
@@ -498,11 +512,14 @@ $CheckIcon = @{
     'Processeur'      = @(0xE945, '#FF9F0A', '#E07800'); 'Virtualisation'  = @(0xE713, '#8E8E93', '#636366')
     'Carte graphique' = @(0xE7F4, '#BF5AF2', '#9338C9'); 'Espace disque'   = @(0xEDA2, '#64D2FF', '#2FA8E0')
     'WSL2'            = @(0xE756, '#5E5CE6', '#4240C4'); 'Firmware iOS'    = @(0xE8EA, '#FF375F', '#D91A45')
+    'iPhone virtuel'  = @(0xE8EA, '#0A84FF', '#0060DF'); 'Outils de build' = @(0xE90F, '#FF9F0A', '#E07800')
+    'Ubuntu (WSL)'    = @(0xE756, '#FF7A45', '#E0561F'); 'Firmware cloudOS' = @(0xE753, '#64D2FF', '#2FA8E0')
+    'vphone-windows'  = @(0xE7F8, '#BF5AF2', '#9338C9'); 'Recherche'       = @(0xE721, '#8E8E93', '#636366')
 }
 function New-CheckRow($c, [bool]$last) {
-    $col = switch ($c.Level) { 'ok' { '#30D158' } 'warn' { '#FF9F0A' } default { '#FF453A' } }
-    $lbl = switch ($c.Level) { 'ok' { 'OK' } 'warn' { 'Attention' } default { 'Bloquant' } }
-    $sg  = switch ($c.Level) { 'ok' { '&#xEC61;' } 'warn' { '&#xE7BA;' } default { '&#xEA39;' } }
+    $col = switch ($c.Level) { 'ok' { '#30D158' } 'warn' { '#FF9F0A' } 'reuse' { '#0A84FF' } 'todo' { '#8E8E93' } 'wait' { '#8E8E93' } default { '#FF453A' } }
+    $lbl = switch ($c.Level) { 'ok' { 'OK' } 'warn' { 'Attention' } 'reuse' { 'Réutilisé' } 'todo' { 'À faire' } 'wait' { '' } default { 'Bloquant' } }
+    $sg  = switch ($c.Level) { 'ok' { '&#xEC61;' } 'warn' { '&#xE7BA;' } 'reuse' { '&#xE73E;' } 'todo' { '&#xE896;' } 'wait' { '&#xE916;' } default { '&#xEA39;' } }
     $ic = if ($CheckIcon.ContainsKey($c.Name)) { $CheckIcon[$c.Name] } else { @(0xE946, '#8E8E93', '#636366') }
     $sep = if ($last) { '' } else { '<Border Height="1" Background="#3A3A3C" Margin="56,0,0,0" VerticalAlignment="Bottom" Grid.ColumnSpan="3"/>' }
     return ConvertFrom-Xaml @"
@@ -526,19 +543,40 @@ function New-CheckRow($c, [bool]$last) {
 </Grid>
 "@
 }
+function Set-Rows($panel, $rows) {
+    $panel.Children.Clear()
+    for ($i = 0; $i -lt $rows.Count; $i++) { [void]$panel.Children.Add((New-CheckRow $rows[$i] ($i -eq $rows.Count - 1))) }
+}
+# Vérifications en deux temps : la recherche de ce qui existe (sondes WSL, 10 à 20 s) tourne sans
+# bloquer la fenêtre ; les listes sont remplies quand elle a fini.
+$planTimer = New-Object Windows.Threading.DispatcherTimer
+$planTimer.Interval = [TimeSpan]::FromMilliseconds(500)
+$planTimer.Add_Tick({ if (Test-PlanReady) { $planTimer.Stop(); Show-Checks } })
 function Update-Checks {
     $script:State.installDir = $ui.TbDir.Text.Trim()
     $script:State.firmwareDir = $ui.TbFw.Text.Trim()
-    $win.Cursor = [Windows.Input.Cursors]::Wait
-    $checks = @(Get-Checks $script:State.installDir)
-    $win.Cursor = $null
+    $ui.BtnInstall.IsEnabled = $false
+    $ui.ReuseSummary.Text = ''; $ui.CheckSummary.Text = ''
+    $wait = [pscustomobject]@{ Name = 'Recherche'; Level = 'wait'; Detail = "Recherche de ce qui est déjà installé ou téléchargé (WSL, outils, firmwares, vphone-windows)…" }
+    Set-Rows $ui.ReuseList @($wait)
     $ui.CheckList.Children.Clear()
-    $fails = 0; $warns = 0
-    for ($i = 0; $i -lt $checks.Count; $i++) {
-        $c = $checks[$i]
-        [void]$ui.CheckList.Children.Add((New-CheckRow $c ($i -eq $checks.Count - 1)))
-        if ($c.Level -eq 'fail') { $fails++ } elseif ($c.Level -eq 'warn') { $warns++ }
-    }
+    $script:Plan = $null
+    Start-Plan
+    $planTimer.Start()
+}
+function Show-Checks {
+    $win.Cursor = [Windows.Input.Cursors]::Wait
+    try {
+        if (-not $script:Plan) { [void](Complete-Plan) }
+        $reuse = @(Get-Reuse)
+        $checks = @(Get-Checks $script:State.installDir)
+    } finally { $win.Cursor = $null }
+    Set-Rows $ui.ReuseList $reuse
+    $n = @($reuse | Where-Object { $_.Level -eq 'reuse' }).Count
+    $ui.ReuseSummary.Text = if ($n) { "$n élément(s) réutilisé(s)" } else { 'rien à réutiliser : installation complète' }
+    Set-Rows $ui.CheckList $checks
+    $fails = @($checks | Where-Object { $_.Level -eq 'fail' }).Count
+    $warns = @($checks | Where-Object { $_.Level -eq 'warn' }).Count
     $ui.CheckSummary.Text = if ($fails) { "$fails point(s) bloquant(s)" } elseif ($warns) { "Prêt · $warns avertissement(s)" } else { 'Tout est prêt' }
     $ui.BtnInstall.IsEnabled = ($fails -eq 0)
 }
@@ -549,7 +587,10 @@ function Select-Folder([string]$desc) {
     return $null
 }
 $ui.BtnRecheck.Add_Click({ Update-Checks })
-$ui.BtnDir.Add_Click({ $p = Select-Folder "Dossier d'installation (prévoir environ 100 Go libres)"; if ($p) { $ui.TbDir.Text = Join-Path $p 'vphone'; Update-Checks } })
+$ui.BtnDir.Add_Click({ $p = Select-Folder "Dossier d'installation (prévoir environ 100 Go libres)"; if ($p) {
+    # Un dossier déjà nommé vphone (ou contenant une installation) est pris tel quel.
+    $ui.TbDir.Text = if ((Split-Path -Leaf $p) -eq 'vphone' -or (Test-Path -LiteralPath (Join-Path $p 'logs')) -or (Test-Path -LiteralPath (Join-Path $p 'vm'))) { $p } else { Join-Path $p 'vphone' }
+    Update-Checks } })
 $ui.BtnFw.Add_Click({ $p = Select-Folder 'Dossier contenant iPhone17,3_27.0.1_24A446_Restore.ipsw (et cloudOS*.ipsw)'; if ($p) { $ui.TbFw.Text = $p; Update-Checks } })
 
 # ========================================================================= pages ===
@@ -616,6 +657,15 @@ function Set-Failed([string]$msg) {
 function Start-Steps {
     Show-Page 'PageProgress'
     Set-Live 'run'
+    if (-not $script:Plan) {
+        # Reprise (après un redémarrage, ou assistant rouvert) : on refait l'inventaire.
+        $ui.StepText.Text = 'Recherche de ce qui est déjà installé…'
+        $win.Dispatcher.Invoke([Action] { }, [Windows.Threading.DispatcherPriority]::Render)
+        [void](Get-Plan)
+    }
+    Set-BuildTarget; Save-State
+    try { [void](New-Item -ItemType Directory -Force -Path (Get-Paths).logs) }   # les journaux des étapes y sont redirigés
+    catch { Set-Failed "Impossible de créer $((Get-Paths).logs) : $($_.Exception.Message)"; return }
     $script:StepIndex = 0; $script:Proc = $null; $script:Attached = $false
     $script:BuildResult = $null
     $script:State.phase = 'running'; Save-State
@@ -726,7 +776,15 @@ function Save-Png([string]$path) {
 }
 function Invoke-Screenshots([string]$dir) {
     [void](New-Item -ItemType Directory -Force -Path $dir)
-    Show-Page 'PageWelcome'; Update-Checks
+    # Inventaire de démonstration (pas les chemins de ce PC).
+    $script:State.installDir = 'G:\vphone'; $ui.TbDir.Text = 'G:\vphone'; $ui.TbFw.Text = ''
+    $script:Plan = [pscustomobject]@{
+        vphoneWindows = $null; phoneFolder = $null; ubuntu = $null
+        ipsw = "D:\Downloads\$IpswName"; cloudos = 'D:\Downloads\cloudOS-23E5207q.ipsw'
+        work = [pscustomobject]@{ distro = 'Ubuntu-26.04'; user = 'alex'; score = 2; tools = $true; vm = $null; vmSteps = 0
+                                  vmDone = $false; sudo = $true; busy = $false; ours = $false }
+    }
+    Show-Page 'PageWelcome'; Show-Checks
     Save-Png (Join-Path $dir 'welcome.png')
     Show-Page 'PageProgress'; Set-Live 'run'
     $ui.StepText.Text = "Restauration d'iOS dans le disque virtuel (30 à 60 min)"
@@ -780,7 +838,10 @@ function Show-AskPreview([string]$path) {
 }
 
 # ======================================================================= démarrage ===
-$ui.TbDir.Text = if ($script:State.installDir) { $script:State.installDir } else { Get-BestInstallDir }
+$d0 = $script:State.installDir
+# Versions <= 0.2.1 ajoutaient \vphone même à un dossier déjà nommé vphone.
+if ($d0 -match '\\vphone\\vphone$' -and -not (Test-Path -LiteralPath (Join-Path $d0 'vm'))) { $d0 = Split-Path -Parent $d0 }
+$ui.TbDir.Text = if ($d0) { $d0 } else { Get-BestInstallDir }
 $ui.TbFw.Text = $script:State.firmwareDir
 $win.Add_ContentRendered({
     if ($Screenshot) {

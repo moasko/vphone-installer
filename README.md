@@ -24,8 +24,15 @@ Vous pouvez fermer la fenêtre à tout moment : la construction continue en arri
 
 1. Téléchargez **`vphone-installer-<version>.zip`** depuis la [page des releases](https://github.com/moasko/vphone-installer/releases), puis décompressez-le.
 2. Double-cliquez sur **`Install-VPhone.cmd`**.
-3. Choisissez un dossier d'installation sur un disque qui a **au moins 100 Go libres**.
-4. Facultatif : si vous avez déjà téléchargé `iPhone17,3_27.0.1_24A446_Restore.ipsw` (et `cloudOS*.ipsw`), indiquez leur dossier pour éviter de les télécharger à nouveau.
+3. Choisissez un dossier d'installation sur un disque qui a **au moins 100 Go libres** (beaucoup moins si une partie est déjà là).
+4. Regardez la liste **« Déjà présent sur ce PC »** : l'assistant cherche tout seul ce qui existe déjà et le réutilise, le reste est fait depuis zéro.
+   - un iPhone déjà construit (dossier téléphone), ou commencé dans WSL : la construction reprend là où elle s'était arrêtée ;
+   - les outils vphone-linux déjà compilés dans une distribution WSL (1 à 2 h gagnées) ;
+   - une distribution Ubuntu existante, ou l'image `ubuntu-26.04*.tar*` déjà téléchargée ;
+   - `iPhone17,3_27.0.1_24A446_Restore.ipsw` et `cloudOS*.ipsw` (Téléchargements, Bureau, Documents, dossiers aux noms parlants sur chaque disque) ;
+   - vphone-windows déjà installé.
+
+   Si les firmwares sont ailleurs, indiquez leur dossier dans « Firmwares déjà téléchargés ».
 5. Cliquez sur **Installer**.
 
 ## Aperçu

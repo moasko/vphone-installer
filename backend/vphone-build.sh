@@ -33,6 +33,7 @@ while [ $# -gt 0 ]; do
     --status-dir) STATUS_DIR=$2; shift ;;
     --ipsw)       IPSW=$2; shift ;;
     --cloudos)    CLOUDOS=$2; shift ;;
+    --name)       VM_NAME=$2; shift ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac; shift
 done
@@ -59,12 +60,34 @@ fi
 stage() { echo "@@STAGE $1"; printf '\033[1;34m==>\033[0m [%s] %s\n' "$(date '+%H:%M:%S')" "$2"; }
 fail()  { echo "@@FAILED $*"; exit 1; }
 
+# Tools already built by an earlier run (of this script or of setup.sh by hand)?
+tools_ready() {
+  [ -x "$SRC/qemu/build/qemu-system-aarch64" ] || return 1
+  ls "$SRC"/linux-create/.build/out/out/Products/Release-linux-*/vphone-cli >/dev/null 2>&1 || return 1
+  local ko=$SRC/.build/linux-apfs-rw/apfs.ko
+  [ -f "$ko" ] || return 1
+  # apfs.ko must match the running WSL kernel (a WSL update changes it: then setup.sh rebuilds).
+  [ "$(modinfo -F vermagic "$ko" 2>/dev/null | cut -d' ' -f1)" = "$(uname -r)" ]
+}
+# A build started by hand (setup.sh / create-vm.sh in a terminal) must not run twice at once.
+wait_foreign() { # wait_foreign <pgrep pattern> <what>
+  local n=0
+  while pgrep -f "$1" >/dev/null; do
+    [ "$n" -eq 0 ] && echo "waiting for the $2 already running in this distro to finish"
+    n=$((n + 1)); sleep 60
+  done
+}
+
 # ------------------------------------------------------------------ sources --
 stage sources "Fetching vphone-linux $VPHONE_LINUX_REF"
 if [ ! -d "$SRC/.git" ]; then
   git clone "$VPHONE_LINUX_REPO" "$SRC" || fail "could not clone $VPHONE_LINUX_REPO (network?)"
 fi
-if [ "$(git -C "$SRC" describe --tags --exact-match 2>/dev/null)" != "$VPHONE_LINUX_REF" ]; then
+if tools_ready; then
+  # An existing, built checkout is kept as it is (with the user's own changes): its tools and
+  # VMs belong to that version.
+  echo "reusing $SRC as it is ($(git -C "$SRC" describe --tags --always 2>/dev/null)): tools already built"
+elif [ "$(git -C "$SRC" describe --tags --exact-match 2>/dev/null)" != "$VPHONE_LINUX_REF" ]; then
   git -C "$SRC" fetch --tags origin || fail "could not fetch vphone-linux tags"
   # fixes.sh edits tracked files: stash them so the checkout of the pin is clean.
   git -C "$SRC" stash -q 2>/dev/null || true
@@ -78,8 +101,11 @@ bash "$HERE/fixes.sh" "$SRC" || fail "a fix could not be applied (see above)"
 # -------------------------------------------------------------------- setup --
 # Dependencies, Swift, Rust, QEMU, the WSL kernel tree for linux-apfs-rw... (1-2 h, once).
 stage setup "Building the tools (once; 1-2 hours)"
+wait_foreign '[s]etup/setup.sh' 'setup.sh'
 run_setup() { ( cd "$SRC" && ./setup/setup.sh -y ); }
-if ! run_setup; then
+if tools_ready; then
+  echo "tools already built: setup.sh skipped"
+elif ! run_setup; then
   # Known failure: an interrupted kernel build leaves a broken generated certificate file.
   # Remove it, finish the kernel build the way tools/wsl-kernel-tree.sh does, then retry.
   echo "setup.sh failed: retrying once after repairing the WSL kernel tree"
@@ -119,6 +145,7 @@ fi
 # Download (what is missing), GPU driver, firmware patch, restore, CFW and first boot.
 # create-vm.sh keeps a state file per VM, so each attempt resumes after the last good step.
 stage create "Building the iPhone (several hours, mostly waiting)"
+wait_foreign '[c]reate-vm.sh' 'create-vm.sh'
 cpus=$(nproc)
 smp=$(( cpus > 2 ? cpus - 2 : 1 )); [ "$smp" -le 8 ] || smp=8
 attempt=0 rc=1
